@@ -1,5 +1,5 @@
 """Tests for glycorender: the SVG subset GlycoDraw emits, and the PNG/PDF/SVG backends."""
-import base64, importlib.metadata, math, os, re, shutil, struct, zlib
+import base64, importlib.metadata, math, os, re, shutil, struct, threading, zlib
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -771,6 +771,67 @@ def test_strokes_that_cover_most_of_their_box_or_nothing():
     assert c.ops == []
 
 
+def test_coverage_in_bands_on_threads_is_coverage_in_one_band(monkeypatch):
+    # Rings of a crowd field, nested squares under both rules, and a wavy stroke, over a box of 3 million running sums
+    rings = [[(100 + 60 * k + 700 * math.cos(t / 9), 450 + 60 * k + 380 * math.sin(t / 9)) for t in range(57)]
+             for k in range(4)]
+    wave = raster._edges(raster.stroke_polys([[(5 + 3 * i, 450 + 400 * math.sin(i / 7)) for i in range(300)]], 6, 1, 1),
+                         True)
+    cases = [(raster._edges(rings, True), True, False), (raster._edges(rings, True), False, False),
+             (raster._edges(rings[:1], True), False, True), (wave, False, False)]
+    found = [raster.coverage(e, 0, 0, 966, 900, odd, simple) for e, odd, simple in cases]
+    monkeypatch.setattr(raster, 'DENSE_SPLIT', 1 << 40)
+    for f, (e, odd, simple) in zip(found, cases):
+        assert np.array_equal(f, raster.coverage(e, 0, 0, 966, 900, odd, simple)) and f.max() > 0.99
+    x = np.concatenate([np.arange(0, 9, 0.125), np.random.default_rng(0).random(1000) * 1e6, [5e-324, 1e300]])
+    assert np.array_equal(raster._mod2(x), x % 2.0)
+
+
+def test_rectangles_cover_and_fill_exactly_as_the_running_sums_would(monkeypatch):
+    # Bars, heat cells, and lines past, across, and on the pixel grid, opaque and translucent, clipped and not, some
+    # large enough for a block filled at once, some too thin for one
+    rng = np.random.default_rng(0)
+    rects = []
+    for k in range(400):
+        x, y = np.sort(rng.random(2) * 300 - 20), np.sort(rng.random(2) * 300 - 20)
+        if k % 3 == 0:
+            x, y = np.round(x * 4) / 4, np.round(y * 4) / 4
+        if k % 5 == 0:
+            y[1] = y[0] + rng.random()
+        rects.append(raster._edges([[(x[0], y[0]), (x[1], y[0]), (x[1], y[1]), (x[0], y[1])]], True))
+    def drawn():
+        img = raster.Image(260, 260)
+        img.buf[:] = 0.5
+        for k, e in enumerate(rects):
+            img.paint(e, tuple(rng.random(3)), 1.0 if k % 2 else 0.2 + 0.7 * rng.random(), False,
+                      (10.0, 10.0, 250.0, 240.0) if k % 4 == 0 else None, True)
+        return img.buf, [raster.coverage(e, 0, 0, 260, 260, False, True) for e in rects]
+    rng = np.random.default_rng(1)
+    fast = drawn()
+    monkeypatch.setattr(raster, '_rect', lambda *a: None)
+    rng = np.random.default_rng(1)
+    slow = drawn()
+    assert np.array_equal(fast[0], slow[0]) and all(np.array_equal(a, b) for a, b in zip(fast[1], slow[1]))
+    assert (fast[0][3] > 0.99).mean() > 0.3
+
+
+def test_large_shapes_blend_a_plane_per_thread_as_all_planes_at_once(monkeypatch):
+    # A disc fills most of its box and a slanted line little of its own, both well past PLANES_MIN pixels at 4x
+    c = pdfwrite.Canvas(None, pagesize = (200, 200))
+    c.setFillColorRGB(0.8, 0.3, 0.1, alpha = 0.7)
+    c.circle(100, 100, 90, fill = 1, stroke = 0)
+    c.setStrokeColorRGB(0.1, 0.4, 0.6, alpha = 0.8)
+    c.setLineWidth(3)
+    p = c.beginPath()
+    p.moveTo(5, 10)
+    p.lineTo(195, 190)
+    c.drawPath(p, fill = 0, stroke = 1)
+    threaded = raster.render(c.ops, 200, 200, 4.0, 4.0, (1.0, 1.0, 1.0))
+    monkeypatch.setattr(raster, 'PLANES_MIN', 1 << 40)
+    assert np.array_equal(threaded, raster.render(c.ops, 200, 200, 4.0, 4.0, (1.0, 1.0, 1.0)))
+    assert (threaded < 250).mean() > 0.5
+
+
 def _doc(body, size = 100):
     return ('<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="%d" height="%d" '
             'viewBox="0 0 %d %d">%s</svg>' % (size, size, size, size, body))
@@ -1105,6 +1166,166 @@ def test_pdf_x_names_its_output_intent_and_keeps_info_and_xmp_alike():
     assert again.target.getvalue() == pdf
 
 
+def test_alt_text_tags_the_pdf_and_names_the_svg_and_tiff():
+    def page(alt = None, pdfx = None):
+        c = pdfwrite.Canvas(BytesIO(), pagesize = (100, 80))
+        c.setTitle('Sialylation')
+        c.setFillColorRGB(0.2, 0.4, 0.6)
+        c.rect(10, 10, 30, 30, fill = 1, stroke = 0)
+        if alt:
+            c.setAlt(alt, 'en-GB')
+        c.pdfx = pdfx
+        c.save()
+        return c, c.target.getvalue()
+    plain, tagged = page()[1], page('Bars of α2,6 sialylation <by> tissue & sex')[1]
+    assert b'/StructTreeRoot' not in plain and b'/Lang' not in plain and b'BDC' not in zlib.decompress(
+        re.search(rb'stream\n(.*?)\nendstream', plain, re.S).group(1))
+    # A document element holding one figure, whose marked content wraps the whole page and whose /Alt describes it
+    content = zlib.decompress(re.search(rb'<< /Length \d+ /Filter /FlateDecode >>\nstream\n(.*?)\nendstream', tagged,
+                                        re.S).group(1))
+    assert content.startswith(b'/Figure << /MCID 0 >> BDC\n') and content.endswith(b'\nEMC')
+    figure = re.search(rb'<< /Type /StructElem /S /Figure /P (\d+) 0 R /Pg (\d+) 0 R /K 0 /Alt <FEFF([0-9A-F]+)> /A << '
+                       rb'/O /Layout /BBox \[0 0 100 80\] >> >>', tagged)
+    assert bytes.fromhex(figure.group(3).decode()).decode('utf-16-be') == 'Bars of α2,6 sialylation <by> tissue & sex'
+    assert re.search(rb'%s 0 obj\n<< /Type /StructElem /S /Document /P (\d+) 0 R /K \[\d+ 0 R\] >>' % figure.group(1),
+                     tagged)
+    assert re.search(rb'%s 0 obj\n<< /Type /Page .* /StructParents 0 >>' % figure.group(2), tagged)
+    assert re.search(rb'/Type /StructTreeRoot /K %s 0 R /ParentTree << /Nums \[0 \[\d+ 0 R\]\] >> /ParentTreeNextKey 1'
+                     % figure.group(1), tagged)
+    assert re.search(rb'/Type /Catalog /Pages \d+ 0 R /Lang \(en-GB\) /MarkInfo << /Marked true >> /StructTreeRoot \d+ '
+                     rb'0 R /ViewerPreferences << /DisplayDocTitle true >> >>', tagged)
+    # A PDF/X holds the same tags and the alt text as its XMP description
+    pdfx = page('Bars & more', dict(profile = b'icc', condition = 'CGATS TR 001', info = 'SWOP', date = 1700000000))[1]
+    assert b'<dc:description><rdf:Alt><rdf:li xml:lang="en-GB">Bars &amp; more</rdf:li>' in pdfx
+    assert re.search(rb'/Metadata \d+ 0 R /Lang \(en-GB\) /MarkInfo << /Marked true >> /StructTreeRoot \d+ 0 R', pdfx)
+    c = page('Bars <of> α2,6 & more')[0]
+    svg = c.to_svg()
+    root = re.search(r'<svg [^>]*>', svg).group(0)
+    ids = re.search(r' role="img" aria-labelledby="(grad\w+title) (grad\w+desc)"', root)
+    assert ids and '<title id="%s">Sialylation</title>\n<desc id="%s">Bars &lt;of&gt; α2,6 &amp; more</desc>\n' % (
+        ids.group(1), ids.group(2)) in svg
+    c.alt = None
+    assert 'aria-labelledby' not in c.to_svg() and '<title' not in c.to_svg()
+    px = np.zeros((4, 5, 3), np.uint8)
+    # GlycoDraw's drawings take their aria-label as alt text
+    drawn = convert_svg_to_pdf('<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20" aria-label="SNFG '
+                               'diagram of Gal drawn in x"><circle cx="10" cy="10" r="5" fill="#FFD400"/></svg>',
+                               BytesIO(), return_canvas = True)
+    assert drawn.alt == 'SNFG diagram of Gal drawn in x' and drawn.lang == 'en-US' and drawn.info['Title'] == 'Gal'
+    tags = _untiff(raster.encode_tiff(px, description = 'Bars of α2,6'))[1]
+    assert tags[270] == 'Bars of α2,6'.encode('utf-8') + b'\x00' and 270 not in _untiff(raster.encode_tiff(px))[1]
+
+
+def _unapng(data):
+    """The frames of an APNG that encode_apng wrote, by the specification alone: each frame's box inflated, its rows'
+    filters (None and Up) undone, and laid over the frame before; with each frame's time, the loop count, and the
+    number of frames acTL gives."""
+    pos, frames, boxes, seqs, loop = 8, [], [], [], None
+    w, h, kind = struct.unpack('>IIxB', data[16:26])
+    n = 4 if kind == 6 else 3
+    while pos < len(data):
+        size, tag = struct.unpack('>I4s', data[pos:pos + 8])
+        body = data[pos + 8:pos + 8 + size]
+        assert zlib.crc32(tag + body) & 0xFFFFFFFF == struct.unpack('>I', data[pos + 8 + size:pos + 12 + size])[0]
+        pos += 12 + size
+        if tag == b'acTL':
+            count, loop = struct.unpack('>II', body)
+        elif tag == b'fcTL':
+            seq, fw, fh, x, y, num, den, dispose, blend = struct.unpack('>IIIIIHHBB', body)
+            seqs.append(seq)
+            boxes.append((fw, fh, x, y, num / den))
+            assert (dispose, blend) == (0, 0)
+        elif tag in (b'IDAT', b'fdAT'):
+            if tag == b'fdAT':
+                seqs.append(struct.unpack('>I', body[:4])[0])
+                body = body[4:]
+            fw, fh, x, y, t = boxes[-1]
+            raw = np.frombuffer(zlib.decompress(body), np.uint8).reshape(fh, 1 + fw * n)
+            rows = raw[:, 1:].copy()
+            for r in range(fh):
+                if raw[r, 0] == 2 and r:
+                    rows[r] += rows[r - 1]
+            frame = frames[-1][0].copy() if frames else np.zeros((h, w, n), np.uint8)
+            frame[y:y + fh, x:x + fw] = rows.reshape(fh, fw, n)
+            frames.append((frame, t))
+    assert seqs == list(range(len(seqs))) and count == len(frames)
+    return frames, loop
+
+
+def test_animated_png_stores_each_frame_as_the_box_it_changes():
+    page = np.full((300, 400, 4), 255, np.uint8)
+    frames = []
+    for k in range(5):
+        f = page.copy()
+        f[200 - 30 * k:250, 50:90, :3] = (230, 80, 40)
+        f[200 - 20 * k:250, 150:190, :3] = (40, 120, 200)
+        frames.append(f)
+    # A frame equal to the one before adds its time to it, and a long one keeps hundredths of a second
+    frames.insert(2, frames[1])
+    data = raster.encode_apng(frames, [0.5, 0.25, 0.125, 1, 1, 100.0], loop = 3,
+                              texts = (('Description', 'Bars'), ('Title', 'α2,6')), dpi = (300, 300))
+    got, loop = _unapng(data)
+    assert loop == 3 and [t for _, t in got] == [0.5, 0.375, 1, 1, 100]
+    assert all(np.array_equal(g[..., :3], f[..., :3]) for (g, _), f in zip(got, frames[:2] + frames[3:]))
+    # Opaque frames carry no alpha; the boxes hold only what moved, so five frames take about what one does
+    assert data[25] == 2 and len(data) < 2 * len(raster.encode_png(frames[-1]))
+    assert b'tEXtDescription\x00Bars' in data and b'iTXtTitle\x00' in data and b'pHYs' in data
+    clear = [f.copy() for f in frames[:2]]
+    clear[1][0, 0, 3] = 0
+    got = _unapng(raster.encode_apng(clear, 0.1))[0]
+    assert np.array_equal(got[1][0], clear[1]) and got[0][1] == 0.1
+    try:
+        from PIL import Image, ImageSequence
+    except ImportError:
+        return
+    shown = [np.asarray(f.convert('RGB')) for f in ImageSequence.Iterator(Image.open(BytesIO(data)))]
+    assert len(shown) == 5 and all(np.array_equal(s, f[..., :3]) for s, f in zip(shown, frames[:2] + frames[3:]))
+    for bad, why in (([], 'one or more frames'), ([page, page[:10]], 'of one size'), ([page[..., 0]], 'of one size')):
+        with pytest.raises(ValueError, match = why):
+            raster.encode_apng(bad)
+    with pytest.raises(ValueError, match = '2 delays for 1 frames'):
+        raster.encode_apng([page], [1, 2])
+
+
+def test_without_threads_every_pool_runs_its_jobs_in_turn_to_the_same_pixels(monkeypatch):
+    # Large shapes, a long stroke, glow strokes, and an image, past every size that turns threads on, in every raster
+    # format
+    c = pdfwrite.Canvas(None, pagesize = (300, 300))
+    c.setFillColorRGB(0.8, 0.3, 0.1, alpha = 0.7)
+    c.circle(150, 150, 140, fill = 1, stroke = 0)
+    c.setFillGradient('linear', (0, 0, 0, 300), [(0, (0.1, 0.2, 0.3, 1.0)), (1, (0.9, 0.8, 0.7, 0.5))])
+    c.rect(20, 20, 260, 120, fill = 1, stroke = 0)
+    c.setStrokeColorRGB(0.1, 0.4, 0.6, alpha = 0.8)
+    p = c.beginPath()
+    p.moveTo(5, 150)
+    for i in range(1, 300):
+        p.lineTo(5 + i, 150 + 100 * math.sin(i / 9))
+    c.setLineWidth(3)
+    c.drawPath(p, fill = 0, stroke = 1)
+    c.drawStrokes(p, [12, 6, 3], [0.1, 0.2, 1.0])
+    px = np.zeros((400, 400, 4), np.uint8)
+    px[..., 0], px[..., 3] = np.arange(400)[:, None] % 256, 200
+    c.translate(50, 50)
+    c.scale(200, 200)
+    c.drawImage(raster.encode_png(px))
+    def made():
+        page = raster.render(c.ops, 300, 300, 4.0, 4.0, (1.0, 1.0, 1.0))
+        return page, raster.encode_png(page), raster.encode_tiff(page), raster.encode_apng([page, page[::-1]])
+    threaded = made()
+    monkeypatch.setattr(raster, 'THREADED', False)
+    def refuse(self):
+        raise RuntimeError("can't start new thread")
+    monkeypatch.setattr(threading.Thread, 'start', refuse)
+    in_turn = made()
+    assert np.array_equal(threaded[0], in_turn[0]) and threaded[1:] == in_turn[1:]
+    with raster.workers(4) as pool:
+        assert pool.submit(sorted, [3, 1]).result() == [1, 3] and isinstance(pool.submit(int, 'x').exception(),
+                                                                              ValueError)
+    monkeypatch.setattr(raster, 'THREADED', True)
+    with pytest.raises(RuntimeError, match = "can't start new thread"):
+        made()
+
+
 def test_attachments_travel_in_the_pdf_and_leave_the_page_alone():
     def page(attachments):
         c = pdfwrite.Canvas(BytesIO(), pagesize = (100, 100))
@@ -1166,3 +1387,275 @@ def test_box_blur_takes_windows_wider_than_the_array():
                 p = np.pad(b, [(w // 2, w // 2) if i == axis else (0, 0) for i in range(2)])
                 b = sum(np.take(p, np.arange(j, j + b.shape[axis]), axis = axis) for j in range(w)) / w
         assert np.allclose(raster._box_blur(small, radius), b, atol = 1e-5)
+
+
+def _untiff(data):
+    """Pixels, tags, and the ICC profile of a TIFF that encode_tiff wrote, read by the specification alone: its
+    directory, its strips, LZW decoded with TIFF's early change, and the horizontal predictor undone."""
+    at = struct.unpack('<I', data[4:8])[0]
+    tags = {}
+    for k in range(struct.unpack('<H', data[at:at + 2])[0]):
+        tag, kind, n, value = struct.unpack('<HHII', data[at + 2 + 12 * k:at + 14 + 12 * k])
+        size = {2: 1, 3: 2, 4: 4, 5: 8, 7: 1}[kind] * n
+        raw = data[at + 10 + 12 * k:at + 10 + 12 * k + size] if size <= 4 else data[value:value + size]
+        tags[tag] = (raw if kind in (2, 7) else
+                     [struct.unpack('<II', raw[8 * j:8 * j + 8]) for j in range(n)] if kind == 5
+                     else list(struct.unpack('<%d%s' % (n, 'H' if kind == 3 else 'I'), raw)))
+    def unlzw(blob):
+        bits = ''.join(format(b, '08b') for b in blob)
+        out, table, width, pos, prev = bytearray(), [bytes([i]) for i in range(256)] + [b'', b''], 9, 0, None
+        while True:
+            code = int(bits[pos:pos + width], 2)
+            pos += width
+            if code == 257:
+                return bytes(out)
+            if code == 256:
+                table, width, prev = table[:258], 9, None
+                continue
+            entry = table[code] if code < len(table) else prev + prev[:1]
+            if prev is not None:
+                table.append(prev + entry[:1])
+            out += entry
+            prev = entry
+            if len(table) == (1 << width) - 1 and width < 12:
+                width += 1
+    w, h, n = tags[256][0], tags[257][0], tags[277][0]
+    unpack = {5: unlzw, 8: zlib.decompress, 1: bytes}[tags[259][0]]
+    body = b''.join(unpack(data[o:o + c]) for o, c in zip(tags[273], tags[279]))
+    px = np.frombuffer(body, np.uint8).reshape(h, w, n)
+    if tags.get(317) == [2]:
+        px = np.cumsum(px, axis = 1, dtype = np.uint8)
+    return px, tags
+
+
+def test_tiff_holds_its_pixels_in_every_compression_and_color():
+    rng = np.random.default_rng(5)
+    flat = np.full((40, 60, 3), 255, np.uint8)
+    flat[10:20, 5:50] = (30, 90, 160)
+    cases = [(rng.integers(0, 256, (17, 23, 3), np.uint8), {}), (flat, {}),
+             (rng.integers(0, 256, (9, 11, 4), np.uint8), {}),
+             (rng.integers(0, 256, (12, 7, 4), np.uint8), dict(cmyk = True, icc = b'profile')),
+             (np.zeros((1, 1, 3), np.uint8), {})]
+    for arr, opts in cases:
+        for compression in ('lzw', 'deflate', 'none'):
+            data = raster.encode_tiff(arr, (300.0, 600.0), compression, extra = [(65000, b'private bytes')], **opts)
+            px, tags = _untiff(data)
+            assert (px == arr).all() and tags[282] == [(300000, 1000)] and tags[283] == [(600000, 1000)]
+            assert tags[65000] == b'private bytes' and tags[262] == [5 if opts else 2]
+            assert (tags[332] == [1] and tags[34675] == b'profile') if opts else 332 not in tags
+            assert tags.get(338) == ([2] if arr.shape[2] == 4 and not opts else None)
+    # Opaque RGBA is written as RGB; an unknown compression is refused
+    rgba = np.dstack([flat, np.full(flat.shape[:2], 255, np.uint8)])
+    assert _untiff(raster.encode_tiff(rgba))[1][277] == [3]
+    with pytest.raises(ValueError, match = 'compression'):
+        raster.encode_tiff(flat, compression = 'jpeg')
+
+
+def test_lzw_jumps_along_runs_of_zeros_as_a_byte_at_a_time_would_code_them():
+    # Runs around every width switch and the table's reset, after other strings and alone, decode to themselves
+    row = lambda raw: np.frombuffer(raw + b'\0' * (-len(raw) % 3), np.uint8).reshape(1, -1, 3)
+    px = lambda raw: _untiff(raster.encode_tiff(row(raw), compression = 'lzw'))[0].tobytes()
+    for length in [0, 1, 2, 3, 61, 62, 254, 255, 509, 510, 511, 1021, 1022, 2045, 2046, 4092, 4093, 4094, 30000]:
+        for lead in (b'', b'\x05', b'\x00\x07\x00'):
+            raw = lead + b'\x00' * length + b'\x09\x01' + b'\x00' * (length // 3) + b'\x03'
+            assert px(raw)[:len(raw)] == raw
+    rng = np.random.default_rng(6)
+    noise = rng.integers(0, 3, 50000).astype(np.uint8).tobytes()
+    assert px(noise)[:len(noise)] == noise
+    assert raster._lzw(b'') == bytes([0b10000000, 0b01000000, 0b01000000])[:3]
+
+
+def test_tiff_reads_back_in_libtiff_where_pillow_is():
+    image = pytest.importorskip('PIL.Image')
+    rng = np.random.default_rng(7)
+    arr = rng.integers(0, 3, (120, 200, 3), np.uint8) * 100
+    for compression in ('lzw', 'deflate', 'none'):
+        found = image.open(BytesIO(raster.encode_tiff(arr, (300.0, 300.0), compression)))
+        found.load()
+        assert (np.asarray(found) == arr).all() and found.info['dpi'] == (300.0, 300.0)
+
+
+def _eps_body(eps):
+    """An EPS page's deflated runs as PostScript text, in order."""
+    text = eps.decode('latin-1')
+    runs = re.findall(r'cvx exec\n(.*?)~>', text, re.S)
+    return '\n'.join(zlib.decompress(base64.a85decode(run.replace('\n', ''))).decode('latin-1') for run in runs)
+
+
+def test_eps_draws_vector_and_flattens_only_what_is_translucent():
+    c = pdfwrite.Canvas(BytesIO(), pagesize = (200, 120))
+    font = pdfmetrics.fonts[font_to_use]
+    c.setFillColorRGB(0.1, 0.3, 0.5)
+    c.rect(10, 10, 40, 40, fill = 1, stroke = 0)
+    c.saveState()
+    c.setDash([3, 2])
+    c.setStrokeColorRGB(0.6, 0.1, 0.1)
+    c.setLineWidth(1.5)
+    p = c.beginPath()
+    p.moveTo(10, 100)
+    p.curveTo(40, 120, 60, 80, 90, 100)
+    c.drawPath(p, fill = 0, stroke = 1)
+    c.restoreState()
+    c.setFillGradient('linear', (100, 10, 140, 10), [(0, (1, 0, 0)), (0.5, (0, 1, 0)), (1, (0, 0, 1))])
+    c.rect(100, 10, 40, 40, fill = 1, stroke = 0)
+    c.state['fill_grad'] = None
+    c.state['even_odd'] = True
+    c.circle(170, 30, 15, fill = 1, stroke = 0)
+    c.state['even_odd'] = False
+    c.setFont(font.name, 9)
+    c.drawString(10, 60, 'Fuc(a1-2)Gal', charSpace = 0.5)
+    marker = pdfwrite.Path()
+    marker.moveTo(-2, -2)
+    marker.lineTo(2, -2)
+    marker.lineTo(0, 2)
+    marker.close()
+    c.drawMarkers(marker, [60, 70, 80], [20, 25, 30])
+    # A translucent disc over the square, then an invisible hit target and a clipped opaque square above both
+    c.setFillColorRGB(0.9, 0.5, 0.1, alpha = 0.5)
+    c.circle(45, 45, 12, fill = 1, stroke = 0)
+    c.setFillColorRGB(0.0, 0.0, 0.0, alpha = 0.0)
+    c.circle(150, 90, 10, fill = 1, stroke = 0)
+    c.state['clip'] = (((150, 70, 30, 20), (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)), )
+    c.setFillColorRGB(0.2, 0.2, 0.2, alpha = 1.0)
+    c.rect(140, 60, 50, 50, fill = 1, stroke = 0)
+    c.state['clip'] = None
+    eps = c.to_eps(150, 'A (test)', 'tests')
+    head = eps.split(b'%%EndComments')[0].decode('latin-1')
+    assert head.startswith('%!PS-Adobe-3.0 EPSF-3.0') and '%%BoundingBox: 0 0 200 120' in head
+    assert '%%Title: (A \\(test\\))' in head and '%%Creator: tests' in head and 'DocumentSuppliedResources' in head
+    body = _eps_body(eps)
+    # One image, for the disc and what lies under it, between the run up to the disc and the clipped square after it;
+    # the disc itself is in no run, and the invisible target nowhere
+    runs, image = [m.start() for m in re.finditer(rb'cvx exec', eps)], eps.index(b' image\n')
+    assert eps.count(b' image\n') == 1 and len(runs) == 2 and runs[0] < image < runs[1]
+    assert '0.9 0.5 0.1 setrgbcolor' not in body and 'rectclip' in _eps_body(eps[runs[1] - 70:])
+    assert body.count('fill') >= 4 and 'shfill' in body and 'eofill' in body
+    assert '[3 2] 0 setdash' in body and 'curveto' not in body and (' c\n' in body or ' c ' in body)
+    assert body.count('/VK0 {') == 1 and body.count(' VK0') == 3 and 'xshow' in body and 'selectfont' in body
+    assert '0 0 0 setrgbcolor' not in body
+    # The Type 42 font: sfnts strings that each end in the extra byte, and an encoding of its glyphs
+    setup = eps.split(b'%%BeginSetup')[1].split(b'%%EndSetup')[0].decode('latin-1')
+    strings = re.findall(r'<([0-9a-f\n]+)>', setup)
+    assert '/FontType 42 def' in setup and all(s.replace('\n', '').endswith('00') for s in strings)
+    # In CMYK every color is CMYK, the image's too
+    c.cmyk = lambda rgb: np.column_stack([1 - rgb, np.zeros(len(rgb))])
+    cmyk = c.to_eps(150)
+    assert 'setrgbcolor' not in _eps_body(cmyk) and b'/DeviceCMYK setcolorspace' in cmyk and b'/DeviceRGB' not in cmyk
+
+
+def test_eps_splits_large_fonts_and_flattens_a_page_with_effects():
+    c = pdfwrite.Canvas(BytesIO(), pagesize = (400, 60))
+    font = pdfmetrics.fonts[font_to_use]
+    every = ''.join(chr(ch) for ch in sorted(font.ttf.cmap) if ch > 32)
+    c.setFont(font.name, 4)
+    for row in range(0, len(every), 150):
+        c.drawString(5, 5 + row / 15, every[row:row + 150])
+    eps = c.to_eps(72)
+    setup = eps.split(b'%%BeginSetup')[1].split(b'%%EndSetup')[0].decode('latin-1')
+    strings = [s.replace('\n', '') for s in re.findall(r'<([0-9a-f\n]+)>', setup)]
+    # Over 255 glyphs take several encodings, and no string passes PostScript's limit
+    assert len(set(every)) > 255 and setup.count('/FontType 42 def') > 1
+    assert all(len(s) // 2 < 65535 for s in strings)
+    effects = _canvas(shadow = True)
+    assert effects.to_eps(72).count(b' image\n') == 1 and 'xshow' not in _eps_body(effects.to_eps(72))
+
+
+def test_eps_renders_as_the_png_draws_where_ghostscript_is():
+    gs = shutil.which('gswin64c') or shutil.which('gs')
+    if not gs:
+        pytest.skip('Ghostscript is not on this machine')
+    import subprocess, tempfile
+    c = _canvas(shadow = True)
+    with tempfile.TemporaryDirectory() as tmp:
+        eps, png = os.path.join(tmp, 'page.eps'), os.path.join(tmp, 'page.ppm')
+        with open(eps, 'wb') as f:
+            f.write(c.to_eps(144))
+        subprocess.run([gs, '-q', '-dSAFER', '-dBATCH', '-dNOPAUSE', '-dEPSCrop', '-sDEVICE=ppmraw', '-r144',
+                        '-dTextAlphaBits=4', '-dGraphicsAlphaBits=4', '-o', png, eps], check = True)
+        with open(png, 'rb') as f:
+            data = f.read()
+    # The header's width and height, past any comment lines
+    w, h = (int(v) for v in next(line for line in data.split(b'\n')[1:] if not line.startswith(b'#')).split())
+    found = np.frombuffer(data[-w * h * 3:], np.uint8).reshape(h, w, 3).astype(int)
+    shadow, sticker = c._effects()
+    drawn = raster.render(c.ops, c.width, c.height, 2.0, 2.0, (1.0, 1.0, 1.0), shadow, sticker).astype(int)
+    assert found.shape == drawn.shape and np.abs(found - drawn).mean() < 2.0
+
+
+def test_lzw_ends_where_its_last_code_widens_or_fills_the_table():
+    # Every pair of bytes once, so each byte costs a code and an entry: 254 bytes end on the entry that widens the
+    # codes to 10 bits, and 3,836 on the one that fills the table
+    k, seq, word = 256, [], [0, 0, 0]
+    def walk(t, p):
+        if t > 2:
+            if 2 % p == 0:
+                seq.extend(word[1:p + 1])
+        else:
+            word[t] = word[t - p]
+            walk(t + 1, p)
+            for j in range(word[t - p] + 1, k):
+                word[t] = j
+                walk(t + 1, t)
+    walk(1, 1)
+    pairs = bytes(seq + seq[:1])
+    for length in (254, 255, 3836, 3837):
+        raw = pairs[:length - length % 3]
+        arr = np.frombuffer(raw, np.uint8).reshape(1, -1, 3)
+        assert _untiff(raster.encode_tiff(arr, compression = 'lzw'))[0].tobytes() == raw
+    for length in (254, 3836):
+        assert len(raster._lzw(pairs[:length])) > 0
+
+
+def test_eps_flattens_images_text_markers_and_clips_where_they_are_translucent():
+    c = pdfwrite.Canvas(BytesIO(), pagesize = (300, 100))
+    font = pdfmetrics.fonts[font_to_use]
+    png = lambda a: raster.encode_png(np.asarray(a, np.uint8))
+    # An opaque image stays an image of its own; one with alpha, and translucent text, flatten; invisible ones vanish
+    c.saveState()
+    c.translate(5, 5)
+    c.scale(20, 20)
+    c.drawImage(png(np.full((2, 2, 3), 90)))
+    c.restoreState()
+    c.saveState()
+    c.translate(40, 5)
+    c.scale(20, 20)
+    c.drawImage(png(np.dstack([np.full((2, 2, 3), 200), np.full((2, 2), 128)])))
+    c.restoreState()
+    c.saveState()
+    c.translate(260, 70)
+    c.scale(10, 10)
+    c.drawImage(png(np.zeros((2, 2, 4))))
+    c.restoreState()
+    c.setFont(font.name, 10)
+    c.setFillColorRGB(0.2, 0.2, 0.6, alpha = 0.5)
+    c.drawString(80, 10, 'see through')
+    c.setFillColorRGB(0.2, 0.2, 0.6, alpha = 0.0)
+    c.drawString(80, 50, 'never seen')
+    # Translucent markers, two translucent discs that overlap and merge, a clipped one, and one off the page
+    marker = pdfwrite.Path()
+    marker.moveTo(0, 0)
+    marker.lineTo(3, 0)
+    marker.lineTo(0, 3)
+    marker.close()
+    c.setFillColorRGB(0.8, 0.1, 0.1, alpha = 0.4)
+    c.drawMarkers(marker, [200, 205], [80, 82])
+    c.circle(150, 50, 10, fill = 1, stroke = 0)
+    c.circle(160, 50, 10, fill = 1, stroke = 0)
+    c.state['clip'] = (((240, 10, 20, 20), (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)), )
+    c.circle(250, 20, 15, fill = 1, stroke = 0)
+    c.state['clip'] = None
+    c.circle(-50, -50, 5, fill = 1, stroke = 0)
+    # A long path, which wraps
+    c.setFillColorRGB(0.1, 0.5, 0.2, alpha = 1.0)
+    p = c.beginPath()
+    p.moveTo(10, 90)
+    for j in range(60):
+        p.lineTo(10 + j * 4, 90 + (j % 2) * 3)
+    c.drawPath(p, fill = 0, stroke = 1)
+    eps = c.to_eps(72)
+    body = _eps_body(eps)
+    # The opaque image as itself, and five regions: the image with alpha, the text, the two discs as one, the
+    # markers, and the clipped disc, while the disc off the page leaves none; nothing of the invisible text, and lines
+    # kept short
+    assert eps.count(b' image\n') == 6 and 'never' not in body and 'see through' not in body
+    assert eps.count(b'/Width 2 /Height 2') == 1 and max(len(line) for line in body.split('\n')) <= 200

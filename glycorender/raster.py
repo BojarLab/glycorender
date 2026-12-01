@@ -1,6 +1,6 @@
 """Scanline rasterizer for the pdfwrite display list: coverage accumulation with numpy, PNG out via zlib."""
-import math, os, struct, zlib
-from concurrent.futures import ThreadPoolExecutor
+import math, os, struct, sys, zlib
+from concurrent.futures import Future, ThreadPoolExecutor
 import numpy as np
 
 SS = 4  # vertical subsamples per pixel; horizontal coverage is analytic
@@ -12,6 +12,14 @@ SPARSE_MIN, TILE, SPARSE_SHARE = 1 << 16, 16, 0.5
 BAND = 1 << 19
 # A pool lives only as long as its call, so a fork finds no threads gone missing; numpy and zlib release the GIL
 THREADS = min(8, os.cpu_count() or 1)
+# Pyodide, which runs Python in a browser, and WASI cannot start a thread, so there every pool runs its jobs in turn
+THREADED = sys.platform not in ('emscripten', 'wasi')
+# From a blend of this many pixels on, the four planes go to threads of their own
+PLANES_MIN = 1 << 16
+# From a box of this many cells of running sums on, the dense coverage runs a band of rows per thread
+DENSE_SPLIT = 1 << 20
+# From a rectangle of this many pixels on, its inside is filled as one block
+RECT_BLOCK = 1 << 14
 _UNIT_CIRCLES = {}
 # A byte's value in [0, 1]: indexing with a byte plane costs less than converting and dividing it
 _BYTES = (np.arange(256) / 255.0).astype(np.float32)
@@ -167,6 +175,40 @@ def _outline(subs, hw, cap, join, filled = False):
     return _loops(outer, inner[::-1])
 
 
+def _mod2(x):
+    """x % 2.0 for x >= 0, exactly and five times as fast: halving and the floor are exact, and so, by Sterbenz's
+    lemma, is x less twice that floor."""
+    m = x * 0.5
+    np.floor(m, out = m)
+    m *= -2.0
+    m += x
+    return m
+
+
+def _first(v, y0, rows):
+    """The first of `rows` sub-scanlines y0 + (r + 0.5) / SS at or below each of `v`: the estimate is off by at most one
+    either way, and testing the two rows from one below it settles it exactly, per edge rather than per crossing; the
+    bounds are integers, so min/max stand in for np.clip, whose wrapper costs more."""
+    c = np.ceil((v - y0) * SS - 0.5).astype(np.intp) - 1
+    return np.minimum(np.maximum(c + (y0 + (c + 0.5) / SS < v) + (y0 + (c + 1.5) / SS < v), 0), rows)
+
+
+def _rect(edges, x0, y0, w, h):
+    """An axis-aligned rectangle's coverage of the pixel box at (x0, y0), size (w, h), as each pixel row's share of
+    sub-scanlines inside it and each column's overlap with it, whose product is exactly what the running sums of
+    coverage add up to, in float64; None for any other outline of a convex polygon. Bars, heat cells, axis lines, and
+    ticks are such rectangles."""
+    if len(edges) != 2 or not (edges[:, 0] == edges[:, 2]).all(): return None
+    top, bottom = _first(np.array(sorted(edges[0, 1::2])), y0, h * SS)
+    r = np.arange(h) * SS
+    rows = np.maximum(np.minimum(bottom, r + SS) - np.maximum(top, r), 0) / SS
+    left, right = (min(max(v - x0, 0.0), float(w)) for v in sorted(edges[:, 0].tolist()))
+    c = np.arange(w)
+    cols = np.minimum(c + 1.0, right)
+    cols -= np.maximum(c, left)
+    return rows, np.clip(cols, 0.0, 1.0, out = cols)
+
+
 def coverage(edges, x0, y0, w, h, even_odd = False, simple = False, sparse = False):
     """Antialiased coverage of `edges` over the pixel box at (x0,y0), size (w,h).
 
@@ -178,23 +220,26 @@ def coverage(edges, x0, y0, w, h, even_odd = False, simple = False, sparse = Fal
     columns, values) of its covered pixels instead of the whole array.
     """
     if not len(edges) or w <= 0 or h <= 0: return np.zeros((h, w), dtype = np.float64)
+    rect = simple and _rect(edges, x0, y0, w, h)
+    if rect: return rect[0][:, None] * rect[1]
     ex0, ey0, ex1, ey1 = edges[:, 0], edges[:, 1], edges[:, 2], edges[:, 3]
     rows = h * SS
-    # An edge crosses the sub-scanlines y0 + (r + 0.5) / SS in [min(ey0, ey1), max(ey0, ey1)): the estimate of the first
-    # one is off by at most one either way, and testing the two rows from one below it settles it exactly, per edge
-    # rather than per crossing; the bounds are integers, so min/max stand in for np.clip, whose wrapper costs more
-    def first(v):
-        c = np.ceil((v - y0) * SS - 0.5).astype(np.intp) - 1
-        return np.minimum(np.maximum(c + (y0 + (c + 0.5) / SS < v) + (y0 + (c + 1.5) / SS < v), 0), rows)
-    lo = first(np.minimum(ey0, ey1))
-    n = first(np.maximum(ey0, ey1)) - lo
+    # An edge crosses the sub-scanlines y0 + (r + 0.5) / SS in [min(ey0, ey1), max(ey0, ey1))
+    lo = _first(np.minimum(ey0, ey1), y0, rows)
+    n = _first(np.maximum(ey0, ey1), y0, rows) - lo
     # Too thin to cross a sub-scanline: bincount of no crossings gives integers, which the in-place steps below refuse
     if not n.any(): return np.zeros((h, w), dtype = np.float64)
     # Every crossing found is real, so its edge's values come by np.repeat, which copies runs, rather than by an index
     ri = np.arange(n.sum()) - np.repeat(np.cumsum(n) - n - lo, n)
     # Crossings come edge by edge, so within each sub-scanline they are already in edge order, which is all that
     # bincount's per-bin accumulation order depends on (a bin never spans two sub-scanlines); no sort is needed
-    xs = np.repeat(ex0, n) + (y0 + (ri + 0.5) / SS - np.repeat(ey0, n)) * np.repeat((ex1 - ex0) / (ey1 - ey0), n)
+    # In place, the same operations in the same order as (ex0 + (y0 + (ri + 0.5) / SS - ey0) * slope) - x0
+    xs = ri + 0.5
+    xs /= SS
+    xs += y0
+    xs -= np.repeat(ey0, n)
+    xs *= np.repeat((ex1 - ex0) / (ey1 - ey0), n)
+    xs += np.repeat(ex0, n)
     xs -= x0
     np.clip(xs, 0.0, float(w), out = xs)
     ix = np.floor(xs).astype(np.intp)
@@ -216,58 +261,93 @@ def coverage(edges, x0, y0, w, h, even_odd = False, simple = False, sparse = Fal
             keep = ix < w
             ri, ix, d, hi = ri[keep], ix[keep], d[keep], hi[keep]
         tr, tc = ri // th, ix // TILE
-        # Running sums along the long axis of an array run several times faster than along a short one
         wind = np.bincount(tc * rows + ri, d, ntc * rows).reshape(ntc, rows)
+        # Each tile column's winding at its left side, row by row: a running sum down the short axis of `wind`, which
+        # numpy's cumsum runs element by element, as one addition of whole rows per tile column, in the same order
         start = np.zeros((ntc, ntr * th))
-        start[1:, :rows] = np.cumsum(wind[:-1], axis = 0)
+        for c in range(1, ntc):
+            np.add(start[c - 1, :rows], wind[c - 1], out = start[c, :rows])
         tile = tr * ntc + tc
         crossed = np.bincount(tile, minlength = ntr * ntc) > 0
-        level = (np.minimum(np.abs(start) / SS, 1.0) if simple else np.abs(start) % 2.0 if even_odd else
-                 np.minimum(np.abs(start), 1.0))
+        level = np.abs(start)
+        if simple:
+            level /= SS
+            np.minimum(level, 1.0, out = level)
+        elif even_odd:
+            level = _mod2(level)
+        else:
+            np.minimum(level, 1.0, out = level)
         # Each pixel row's coverage in a tile without crossings, the same across the tile
-        flat_rows = sum(level[:, s::sub] for s in range(sub)) / sub
+        flat_rows = level[:, ::sub].copy()
+        for s in range(1, sub):
+            flat_rows += level[:, s::sub]
+        flat_rows /= sub
         filled = ~crossed & (flat_rows.reshape(ntc, ntr, TILE).any(axis = 2).T.ravel())
         if (crossed.sum() + filled.sum()) * TILE * TILE <= SPARSE_SHARE * w * h:
             slot = np.cumsum(crossed) - 1
             # Within a tile, sub-scanline s of pixel row y is row s * TILE + y, so that the SS rows of a pixel row are
             # slices rather than a short axis
-            local = ri - tr * th
-            cell = ((slot[tile] * (TILE + 1) + ix - tc * TILE) * th + local % sub * TILE + local // sub)
+            row, part = np.divmod(ri - tr * th, sub)
+            cell = (slot[tile] * (TILE + 1) + ix - tc * TILE) * th + part * TILE + row
+            rest = d - hi
             act = np.flatnonzero(crossed)
             at, ac = act // ntc, act % ntc
-            perm = np.arange(th) % TILE * sub + np.arange(th) // TILE
+            # A tile's top row and left column, and a pixel's row and column within its tile from its place in it
+            top, side = at * TILE, ac * TILE
+            in_y, in_x = np.tile(np.arange(TILE), TILE), np.repeat(np.arange(TILE), TILE)
+            # Each tile's winding at its left side, sub-scanline s of pixel row y at s * TILE + y as in a tile
+            left = start.reshape(ntc, ntr, TILE, sub)
             def band(g):
                 # Tile rows from g on, as many as make up their share of the crossed tiles; each its own running sums
                 lo, hi_ = np.searchsorted(at, (g, g + step))
                 if lo == hi_: return None
                 mine = (tr >= g) & (tr < g + step)
-                acc = np.bincount(np.concatenate([cell[mine], cell[mine] + th]) - lo * (TILE + 1) * th,
-                                  np.concatenate([d[mine] - hi[mine], hi[mine]]),
-                                  (hi_ - lo) * (TILE + 1) * th).reshape(hi_ - lo, TILE + 1, th)
-                acc[:, 0] += start[ac[lo:hi_, None], at[lo:hi_, None] * th + perm]
-                run = np.abs(np.cumsum(acc, axis = 1, out = acc)[:, :TILE])
+                cells, k = cell[mine] - lo * (TILE + 1) * th, hi_ - lo
+                acc = np.bincount(np.concatenate([cells, cells + th]), np.concatenate([rest[mine], hi[mine]]),
+                                  k * (TILE + 1) * th).reshape(k, TILE + 1, th)
+                acc[:, 0] += left[ac[lo:hi_], at[lo:hi_]].transpose(0, 2, 1).reshape(k, th)
+                # Running sums along the tile's columns, one whole column at a time, in cumsum's order; the column past
+                # the tile only takes what spills over
+                for x in range(1, TILE):
+                    acc[:, x] += acc[:, x - 1]
+                run = np.abs(acc[:, :TILE], out = acc[:, :TILE])
                 if simple:
-                    cov = np.minimum(run / SS, 1.0, out = run)
+                    run /= SS
+                    cov = np.minimum(run, 1.0, out = run)
                 else:
-                    m = run % 2.0 if even_odd else run
-                    m = np.minimum(m, 2.0 - m) if even_odd else np.minimum(m, 1.0, out = m)
-                    cov = sum(m[:, :, s * TILE:(s + 1) * TILE] for s in range(SS)) / SS
-                k, px, py = np.nonzero(cov)
-                return at[lo + k] * TILE + py, ac[lo + k] * TILE + px, cov[k, px, py]
+                    if even_odd:
+                        run = _mod2(run)
+                        np.minimum(run, 2.0 - run, out = run)
+                    else:
+                        np.minimum(run, 1.0, out = run)
+                    cov = run[:, :, :TILE] + run[:, :, TILE:2 * TILE]
+                    for s in range(2, SS):
+                        cov += run[:, :, s * TILE:(s + 1) * TILE]
+                    cov /= SS
+                # Tile, column, and row of each covered pixel from its flat place
+                idx = np.flatnonzero(cov)
+                vs = cov.ravel()[idx]
+                tk, pxy = np.divmod(idx, TILE * TILE)
+                ys, xs = top[lo:hi_][tk] + in_y[pxy], side[lo:hi_][tk] + in_x[pxy]
+                within = (ys < h) & (xs < w)
+                return ys[within], xs[within], vs[within]
             step = max(1, -(-ntr // THREADS))
-            with ThreadPoolExecutor(THREADS) as pool:
+            with workers(THREADS) as pool:
                 parts = [p for p in pool.map(band, range(0, ntr, step)) if p is not None]
             # Tiles inside a fill, row by row
-            fc, fy = np.nonzero(flat_rows * np.repeat(filled.reshape(ntr, ntc).T, TILE, axis = 1))
+            fc, fy = (np.nonzero(flat_rows * np.repeat(filled.reshape(ntr, ntc).T, TILE, axis = 1)) if filled.any() else
+                      ((), ()))
             if len(fc):
-                parts.append((np.repeat(fy, TILE), (fc[:, None] * TILE + np.arange(TILE)).ravel(),
-                              np.repeat(flat_rows[fc, fy], TILE)))
-            ys, xs, vs = (np.concatenate(v) for v in zip(*parts)) if parts else (np.zeros(0, np.intp),) * 3
-            within = (ys < h) & (xs < w)
-            return ys[within], xs[within], vs[within]
+                ys, xs = np.repeat(fy, TILE), (fc[:, None] * TILE + np.arange(TILE)).ravel()
+                within = (ys < h) & (xs < w)
+                parts.append((ys[within], xs[within], np.repeat(flat_rows[fc, fy], TILE)[within]))
+            return tuple(np.concatenate(v) for v in zip(*parts)) if parts else (np.zeros(0, np.intp),) * 3
     flat = ri * (w + 2) + ix
-    # bincount accumulates in input order exactly like np.add.at, at a fraction of the cost
-    chunk = max(SS, int(4e6 // (w + 2)) // SS * SS)
+    # bincount accumulates in input order exactly like np.add.at, at a fraction of the cost. A box of DENSE_SPLIT cells
+    # or more goes in bands of rows, one or more per thread and at most 4 million cells each, as each row's running sum
+    # is its own
+    cells = rows * (w + 2)
+    chunk = rows if cells < DENSE_SPLIT else max(SS, int(min(4e6, cells / THREADS)) // (w + 2) // SS * SS)
     cov = np.zeros((h, w), dtype = np.float64) if rows > chunk else None
     def fill(r0):
         r1 = min(rows, r0 + chunk)
@@ -286,8 +366,8 @@ def coverage(edges, x0, y0, w, h, even_odd = False, simple = False, sparse = Fal
             part = np.minimum(band, 1.0, out = band)
         else:
             if even_odd:
-                m = np.abs(wind) % 2.0
-                band = np.minimum(m, 2.0 - m)
+                m = _mod2(np.abs(wind, out = wind))
+                band = np.minimum(m, 2.0 - m, out = m)
             else:
                 band = np.minimum(np.abs(wind, out = wind), 1.0, out = wind)
             # Each row is the mean of SS bands in [0, 1], so it is in [0, 1] itself and needs no clipping
@@ -297,7 +377,7 @@ def coverage(edges, x0, y0, w, h, even_odd = False, simple = False, sparse = Fal
         cov[r0 // (1 if simple else SS):r1 // (1 if simple else SS)] = part
     if cov is None: return fill(0)
     # The bands share nothing, so the result does not depend on who computes which
-    with ThreadPoolExecutor(THREADS) as pool:
+    with workers(THREADS) as pool:
         list(pool.map(fill, range(0, rows, chunk)))
     return cov
 
@@ -423,7 +503,8 @@ def stroke_polys(subs, width, cap, join, dash = None, phase = 0.0):
                         if ml > 1e-9:
                             d = hw / math.sin(half)
                             wedge = [(cx, cy), a, (cx + mx / ml * d, cy + my / ml * d), b]
-                # The wedge's signed area is hw * hw * cross / 2 (the miter tip keeps it convex), so cross is its orientation
+                # The wedge's signed area is hw * hw * cross / 2 (the miter tip keeps it convex), so cross is its
+                # orientation
                 polys.append(wedge if cross > 0 else wedge[::-1])
             if cap == 1 and not closed:
                 polys.append(_arc(run[0][0], run[0][1], hw))
@@ -439,7 +520,8 @@ def _clip_box(clips, flip):
         m = _mul(ctm, flip)
         pts = [_apply(m, x + dx * w, y + dy * h) for dx in (0, 1) for dy in (0, 1)]
         cur = (min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts))
-        box = cur if box is None else (max(box[0], cur[0]), max(box[1], cur[1]), min(box[2], cur[2]), min(box[3], cur[3]))
+        box = cur if box is None else (max(box[0], cur[0]), max(box[1], cur[1]), min(box[2], cur[2]),
+                                       min(box[3], cur[3]))
     return box
 
 
@@ -476,7 +558,8 @@ def _glyph_paths(op, ctm):
                 elif cmd == 'Q':
                     x0, y0 = cur
                     cx, cy, x1, y1 = args
-                    path.append(('c', x0 + 2.0/3*(cx-x0), y0 + 2.0/3*(cy-y0), x1 + 2.0/3*(cx-x1), y1 + 2.0/3*(cy-y1), x1, y1))
+                    path.append(('c', x0 + 2.0/3*(cx-x0), y0 + 2.0/3*(cy-y0), x1 + 2.0/3*(cx-x1), y1 + 2.0/3*(cy-y1),
+                                 x1, y1))
                     cur = (x1, y1)
                 elif cmd == 'Z':
                     path.append(('h',))
@@ -512,28 +595,72 @@ class Image:
         else:
             covered = np.count_nonzero(a)
             if not covered: return
-            # A mostly covered box (a figure or axes background, a square symbol) blends fastest as one slice
+            # A mostly covered box (a figure or axes background, a square symbol) blends fastest as one slice, a large
+            # one a plane per thread, which gives the same values
             if 2 * covered > a.size:
-                sub = self.buf[:, y0:y0 + a.shape[0], x0:x0 + a.shape[1]]
-                sub *= 1 - a
-                sub += col[:, None, None] * a
+                sub, rest = self.buf[:, y0:y0 + a.shape[0], x0:x0 + a.shape[1]], 1 - a
+                if a.size < PLANES_MIN:
+                    sub *= rest
+                    sub += col[:, None, None] * a
+                    return
+                def plane(c):
+                    sub[c] *= rest
+                    sub[c] += col[c] * a
+                _in_threads(plane, range(4))
                 return
             # Otherwise blend only the covered pixels; the edge box of a slanted linkage is mostly empty
             ys, xs = np.nonzero(a)
             v = a[ys, xs]
         # By flat index, which gathers and scatters several times faster than a pair of index arrays
-        idx = (ys + y0) * self.w + xs + x0
+        idx, rest = (ys + y0) * self.w + xs + x0, 1 - v
         flat = self.buf.reshape(4, -1)
-        sub = flat[:, idx]
-        sub *= 1 - v
-        sub += col[:, None] * v
-        flat[:, idx] = sub
+        if len(idx) < PLANES_MIN:
+            sub = flat[:, idx]
+            sub *= rest
+            sub += col[:, None] * v
+            flat[:, idx] = sub
+            return
+        def scattered(c):
+            sub = flat[c, idx]
+            sub *= rest
+            sub += col[c] * v
+            flat[c, idx] = sub
+        _in_threads(scattered, range(4))
     def paint(self, edges, rgb, alpha, even_odd = False, box = None, simple = False):
         if not len(edges) or alpha <= 0: return
         span = self._span(edges, box)
         if span is None: return
         x0, y0, x1, y1 = span
-        a = coverage(edges, x0, y0, x1 - x0, y1 - y0, even_odd, simple, True)
+        w, h = x1 - x0, y1 - y0
+        rect = simple and _rect(edges, x0, y0, w, h)
+        if rect:
+            rows, cols = rect
+            col = np.append(np.asarray(rgb, dtype = np.float32), np.float32(1.0))[:, None, None]
+            strips = ((0, h, 0, w), )
+            # In a large rectangle, the rows and columns it covers whole take its color at alpha as one block, and the
+            # strips around them are blended as _blend would blend them, with the same float32 arithmetic; a small one,
+            # or a thin line, which has no such block, is all strip
+            fr, fc = (np.flatnonzero(rows == 1), np.flatnonzero(cols == 1)) if h * w >= RECT_BLOCK else ((), ())
+            if len(fr) and len(fc):
+                r0, r1, c0, c1 = fr[0], fr[-1] + 1, fc[0], fc[-1] + 1
+                strips = (0, r0, 0, w), (r1, h, 0, w), (r0, r1, 0, c0), (r0, r1, c1, w)
+                block = self.buf[:, y0 + r0:y0 + r1, x0 + c0:x0 + c1]
+                if alpha == 1:
+                    block[:] = col
+                else:
+                    av = np.float32(alpha)
+                    block *= np.float32(1.0) - av
+                    block += col * av
+            for ra, rb, ca, cb in strips:
+                if rb > ra and cb > ca:
+                    a = (rows[ra:rb, None] * cols[None, ca:cb]).astype(np.float32)
+                    if alpha != 1:
+                        a *= alpha
+                    sub = self.buf[:, y0 + ra:y0 + rb, x0 + ca:x0 + cb]
+                    sub *= 1 - a
+                    sub += col * a
+            return
+        a = coverage(edges, x0, y0, w, h, even_odd, simple, True)
         if isinstance(a, tuple):
             # Thin ink over a large box comes as its covered pixels alone
             ys, xs, v = a
@@ -556,14 +683,18 @@ class Image:
         w, h = x1 - x0, y1 - y0
         # What each pixel leaves of the image below it, multiplied by each stroke in turn
         rest = np.ones(h * w, dtype = np.float32)
-        # The coverages on threads of their own, as much of each runs on one
-        with ThreadPoolExecutor(len(layers)) as pool:
-            found = list(pool.map(lambda v: coverage(v[0], x0, y0, w, h, False, v[1], True), layers))
-        for a, (_, _, alpha) in zip(found, layers):
-            if isinstance(a, tuple):
-                rest[a[0] * w + a[1]] *= 1 - a[2].astype(np.float32) * np.float32(alpha)
-            else:
-                rest *= 1 - a.ravel().astype(np.float32) * np.float32(alpha)
+        # The coverages on threads of their own, as much of each runs on one, each taken in turn as soon as it is done
+        # while the later ones run; a layer covers each pixel once, so its pixels go in parts on threads
+        with workers(len(layers)) as pool:
+            for a, (_, _, alpha) in zip(pool.map(lambda v: coverage(v[0], x0, y0, w, h, False, v[1], True), layers),
+                                        layers):
+                if not isinstance(a, tuple):
+                    rest *= 1 - a.ravel().astype(np.float32) * np.float32(alpha)
+                elif len(a[0]):
+                    def scale(s):
+                        rest[a[0][s] * w + a[1][s]] *= 1 - a[2][s].astype(np.float32) * np.float32(alpha)
+                    step = -(-len(a[0]) // THREADS)
+                    _in_threads(scale, [slice(i, i + step) for i in range(0, len(a[0]), step)])
         idx = np.flatnonzero(rest < 1)
         if 2 * len(idx) > rest.size:
             self._blend(rgb, x0, y0, (1 - rest).reshape(h, w))
@@ -600,52 +731,81 @@ class Image:
         cr, cg, cb, ca = sample_stops(stops, t)
         a = cov * ca * alpha
         sub, rest = self.buf[:, y0:y1, x0:x1], 1 - a
-        # Plane by plane, the same arithmetic with a third of the temporaries
-        for c, v in enumerate((cr, cg, cb)):
-            sub[c] = sub[c] * rest + v * a
-        sub[3] = sub[3] * rest + a
+        # A plane per thread, each the same float64 arithmetic with as few temporaries as it takes
+        def plane(c):
+            v = sub[c] * rest
+            v += (cr, cg, cb)[c] * a if c < 3 else a
+            sub[c] = v
+        _in_threads(plane, range(4))
     def rgb(self, background = None):
-        # Only the inked pixels are computed, gathered by flat index, as a figure is mostly empty page
-        flat = self.buf.reshape(4, -1)
+        # A band of rows and a channel at a time, on threads, which runs faster than gathering the inked pixels
+        bands = [rows for rows in np.array_split(np.arange(self.h), max(1, min(THREADS, self.h * self.w >> 18)))
+                 if len(rows)]
         if background is None:  # keep the alpha channel; the buffer is premultiplied
-            # Un-premultiply only the inked pixels; everything else is (0, 0, 0, 0)
-            out = np.zeros((self.h * self.w, 4), dtype = np.uint8)
-            def straight(idx):
-                px = flat[:, idx]
-                v = np.empty((len(idx), 4))
-                v[:, :3] = (px[:3] / px[3]).T
-                v[:, 3] = px[3]
+            # Un-premultiplied where there is ink; everything else is (0, 0, 0, 0)
+            out = np.zeros((self.h, self.w, 4), dtype = np.uint8)
+            def straight(rows):
+                px = self.buf[:, rows[0]:rows[-1] + 1]
+                seen = px[3] > 1e-6
+                for c in range(4):
+                    v = (np.divide(px[c], px[3], out = np.zeros_like(px[c]), where = seen) if c < 3 else
+                         px[3]).astype(np.float64)
+                    v *= 255.0
+                    v += 0.5
+                    plane = np.clip(v, 0, 255, out = v).astype(np.uint8)
+                    plane[~seen] = 0
+                    out[rows[0]:rows[-1] + 1, :, c] = plane
+            _in_threads(straight, bands)
+            return out
+        # Every pixel over the background, where untouched pixels, of zero color and alpha, keep its own bytes
+        bg = np.asarray(background, dtype = np.float64)
+        fill = np.clip(bg * 255.0 + 0.5, 0, 255).astype(np.uint8)
+        out = np.empty((self.h, self.w, 3), dtype = np.uint8)
+        def over(rows):
+            px = self.buf[:, rows[0]:rows[-1] + 1]
+            bare, rest = px[3] == 0, 1 - px[3]
+            for c in range(3):
+                v = rest * bg[c]
+                v += px[c]
                 v *= 255.0
                 v += 0.5
-                out[idx] = np.clip(v, 0, 255, out = v).astype(np.uint8)
-            _in_parts(straight, np.flatnonzero(flat[3] > 1e-6))
-            return out.reshape(self.h, self.w, 4)
-        # Untouched pixels hold zero color and zero alpha, so they come out as the background color itself
-        bg = np.asarray(background, dtype = np.float64)
-        # Filled a whole row at a time, as broadcasting three bytes per pixel is several times slower
-        out = np.empty((self.h, self.w * 3), dtype = np.uint8)
-        out[...] = np.tile(np.clip(bg * 255.0 + 0.5, 0, 255).astype(np.uint8), self.w)
-        out = out.reshape(-1, 3)
-        def over(idx):
-            px = flat[:, idx]
-            v = (1 - px[3]) * bg[:, None]
-            v += px[:3]
-            v *= 255.0
-            v += 0.5
-            out[idx] = np.clip(v, 0, 255, out = v).astype(np.uint8).T
-        _in_parts(over, np.flatnonzero(flat[3] != 0))
-        return out.reshape(self.h, self.w, 3)
+                plane = np.clip(v, 0, 255, out = v).astype(np.uint8)
+                plane[bare] = fill[c]
+                out[rows[0]:rows[-1] + 1, :, c] = plane
+        _in_threads(over, bands)
+        return out
 
 
-def _in_parts(work, idx):
-    """`work` on the flat pixel indices, in parts on threads when there are millions: each pixel is its own, so the
-    result is the same."""
-    parts = np.array_split(idx, max(1, min(THREADS, len(idx) >> 18)))
-    if len(parts) == 1:
-        work(idx)
-        return
-    with ThreadPoolExecutor(len(parts)) as pool:
-        list(pool.map(work, parts))
+class _InTurn:
+    """A pool's map and submit on the calling thread, for where no thread can start: each job runs in turn, which gives
+    what threads give, as every job handed to a pool is its own."""
+    def __enter__(self):
+        return self
+    def __exit__(self, *exc):
+        return False
+    def map(self, work, *jobs):
+        return map(work, *jobs)
+    def submit(self, work, *args, **kwargs):
+        done = Future()
+        try:
+            done.set_result(work(*args, **kwargs))
+        except Exception as e:
+            done.set_exception(e)
+        return done
+
+
+def workers(n):
+    """A pool of `n` threads to use in a with block, as concurrent.futures' ThreadPoolExecutor, or, where Python cannot
+    start a thread (THREADED is False, as in Pyodide), a stand-in whose map and submit run each job in turn; viscose
+    takes its pools here too."""
+    return ThreadPoolExecutor(n) if THREADED else _InTurn()
+
+
+def _in_threads(work, jobs):
+    """`work` on each job, such as a plane or a band of rows, a thread each, as numpy runs its loops, fancy indexing
+    included, outside the interpreter's lock: each job is its own, so the result is the same."""
+    with workers(min(THREADS, len(jobs))) as pool:
+        list(pool.map(work, jobs))
 
 
 def deflate_rows(rows, h):
@@ -672,7 +832,7 @@ def deflate_rows(rows, h):
         packer = zlib.compressobj(6, zlib.DEFLATED, -15)
         return packer.compress(raw) + packer.flush(zlib.Z_SYNC_FLUSH if r0 + band < h else zlib.Z_FINISH), raw
     # Twice the usual threads, as each band has two candidates
-    with ThreadPoolExecutor(2 * THREADS) as pool:
+    with workers(2 * THREADS) as pool:
         done = list(pool.map(deflate, [(r0, kind) for r0 in range(0, h, band) for kind in (0, 2)]))
     # None where the two tie
     bands = [min(done[i], done[i + 1], key = lambda d: len(d[0])) for i in range(0, len(done), 2)]
@@ -682,25 +842,188 @@ def deflate_rows(rows, h):
     return b'\x78\x9c' + b''.join(packed for packed, _ in bands) + struct.pack('>I', check & 0xFFFFFFFF)
 
 
+def _chunk(tag, body):
+    return struct.pack('>I', len(body)) + tag + body + struct.pack('>I', zlib.crc32(tag + body) & 0xFFFFFFFF)
+
+
+def _head(w, h, alpha, texts, dpi):
+    """A PNG's signature and the chunks that go before its image: the header, the resolution, and the texts."""
+    out = [b'\x89PNG\r\n\x1a\n', _chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 6 if alpha else 2, 0, 0, 0))]
+    if dpi:  # pHYs, so Word, PowerPoint, and Inkscape place the PNG at the same physical size as the PDF
+        out.append(_chunk(b'pHYs', struct.pack('>IIB', int(round(dpi[0] / 0.0254)), int(round(dpi[1] / 0.0254)), 1)))
+    for key, value in texts:
+        try:
+            out.append(_chunk(b'tEXt', key.encode('latin-1') + b'\x00' + value.encode('latin-1')))
+        except UnicodeEncodeError:  # tEXt is Latin-1 only; iTXt (uncompressed, no language tag) carries UTF-8
+            out.append(_chunk(b'iTXt', key.encode('latin-1') + b'\x00' * 5 + value.encode('utf-8')))
+    return out
+
+
 def encode_png(arr, texts = (), dpi = None):
     """uint8 (H,W,3) or (H,W,4) -> PNG bytes, with optional (keyword, value) tEXt chunks and (x, y) resolution."""
     if arr.shape[2] == 4 and arr[:, :, 3].min() == 255:
         arr = arr[:, :, :3]  # nothing is transparent, so don't pay for an alpha channel
     h, w = arr.shape[:2]
-    idat = deflate_rows(arr, h)
-    def chunk(tag, body):
-        return struct.pack('>I', len(body)) + tag + body + struct.pack('>I', zlib.crc32(tag + body) & 0xFFFFFFFF)
-    out = [b'\x89PNG\r\n\x1a\n', chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 6 if arr.shape[2] == 4 else 2, 0, 0, 0))]
-    if dpi:  # pHYs, so Word, PowerPoint, and Inkscape place the PNG at the same physical size as the PDF
-        out.append(chunk(b'pHYs', struct.pack('>IIB', int(round(dpi[0] / 0.0254)), int(round(dpi[1] / 0.0254)), 1)))
-    for key, value in texts:
-        try:
-            out.append(chunk(b'tEXt', key.encode('latin-1') + b'\x00' + value.encode('latin-1')))
-        except UnicodeEncodeError:  # tEXt is Latin-1 only; iTXt (uncompressed, no language tag) carries UTF-8
-            out.append(chunk(b'iTXt', key.encode('latin-1') + b'\x00' * 5 + value.encode('utf-8')))
-    out.append(chunk(b'IDAT', idat))
-    out.append(chunk(b'IEND', b''))
-    return b''.join(out)
+    return b''.join(_head(w, h, arr.shape[2] == 4, texts, dpi) + [_chunk(b'IDAT', deflate_rows(arr, h)),
+                                                                   _chunk(b'IEND', b'')])
+
+
+def encode_apng(frames, delays = 0.1, loop = 0, texts = (), dpi = None):
+    """uint8 frames of one shape, (H,W,3) or (H,W,4), -> animated PNG bytes, which browsers, Office, and image viewers
+    play, and any other PNG reader shows as its first frame. `delays` is each frame's time on screen in seconds, one for
+    all frames or one each, and `loop` how many times it plays, 0 for ever; texts and dpi are as for encode_png.
+
+    Each frame after the first holds only the box where it differs from the frame before, and replaces those pixels
+    (dispose none, blend source), so a figure whose marks move over a still page stores the page once; a frame equal to
+    the one before adds its time to that one.
+    """
+    frames = [np.ascontiguousarray(f, dtype = np.uint8) for f in frames]
+    if not frames or any(f.shape != frames[0].shape or f.ndim != 3 or f.shape[2] not in (3, 4) for f in frames):
+        raise ValueError('an animation takes one or more frames, all (H,W,3) or all (H,W,4) of one size')
+    delays = [float(delays)] * len(frames) if np.ndim(delays) == 0 else [float(t) for t in delays]
+    if len(delays) != len(frames):
+        raise ValueError(f'{len(delays)} delays for {len(frames)} frames')
+    h, w, n = frames[0].shape
+    if n == 4 and all(f[:, :, 3].min() == 255 for f in frames):
+        frames = [np.ascontiguousarray(f[:, :, :3]) for f in frames]
+    # Each frame shown, as its box (top, bottom, left, right), its time, and its pixels
+    shown = [[(0, h, 0, w), delays[0], frames[0]]]
+    for before, f, t in zip(frames, frames[1:], delays[1:]):
+        moved = (before != f).any(axis = 2)
+        if not moved.any():
+            shown[-1][1] += t
+            continue
+        ys, xs = np.flatnonzero(moved.any(axis = 1)), np.flatnonzero(moved.any(axis = 0))
+        shown.append([(ys[0], ys[-1] + 1, xs[0], xs[-1] + 1), t, f])
+    out = _head(w, h, frames[0].shape[2] == 4, texts, dpi) + [_chunk(b'acTL', struct.pack('>II', len(shown), loop))]
+    seq = 0
+    for k, ((y0, y1, x0, x1), t, f) in enumerate(shown):
+        # A frame's time as a fraction of a second: in thousandths, or coarser where that passes 16 bits
+        den = next((d for d in (1000, 100, 10) if round(t * d) <= 0xFFFF), 1)
+        out.append(_chunk(b'fcTL', struct.pack('>IIIIIHHBB', seq, x1 - x0, y1 - y0, x0, y0, min(0xFFFF, round(t * den)),
+                                               den, 0, 0)))
+        seq += 1
+        data = deflate_rows(np.ascontiguousarray(f[y0:y1, x0:x1]), y1 - y0)
+        if k:
+            out.append(_chunk(b'fdAT', struct.pack('>I', seq) + data))
+            seq += 1
+        else:
+            out.append(_chunk(b'IDAT', data))
+    return b''.join(out + [_chunk(b'IEND', b'')])
+
+
+def _lzw(data):
+    """TIFF's LZW of a bytes object, as libtiff writes it: a clear code first, codes from 9 to 12 bits, most significant
+    bit first, a code wider once the next to be assigned reaches 512, 1024, or 2048, a clear code when it reaches 4094,
+    and an end code. The table is keyed by integers, a code and the byte after it, so no string is built per byte.
+    Runs of zeros, which the horizontal predictor leaves wherever a figure is flat, are taken a code at a time: the
+    table holds the strings of 1 to `len(zeros) - 1` zeros, each added only as the next longest, so a code that stands
+    for zeros extends along a run to the longest such string the run reaches in one step."""
+    codes, widths, table, n, width = [256], [9], {}, 258, 9
+    size = len(data)
+    w = data[0] if size else None
+    nonzero = np.flatnonzero(np.frombuffer(data, np.uint8))
+    # zeros[k] is the code of k zeros, and `run` how many zeros the current string w stands for, or 0 for other strings
+    zeros, run, i = [None, 0], 1 if size and data[0] == 0 else 0, 1
+    get, emit, wide = table.get, codes.append, widths.append
+    while i < size:
+        if run and data[i] == 0:
+            at = np.searchsorted(nonzero, i)
+            reach = (int(nonzero[at]) if at < len(nonzero) else size) - i
+            longest = len(zeros) - 1
+            if run + reach <= longest:
+                w, run, i = zeros[run + reach], run + reach, i + reach
+                continue
+            w, i, run = zeros[longest], i + longest - run, longest
+        c = data[i]
+        i += 1
+        found = get(w << 8 | c)
+        if found is not None:
+            w, run = found, 0
+            continue
+        emit(w)
+        wide(width)
+        table[w << 8 | c] = n
+        if run and c == 0:
+            zeros.append(n)
+        n += 1
+        w, run = c, 1 if c == 0 else 0
+        if n == 4094:
+            emit(256)
+            wide(width)
+            table, n, width, zeros = {}, 258, 9, [None, 0]
+            get = table.get
+        elif n == 1 << width:
+            width += 1
+    # The last code counts as an entry, as the reader adds one for it, which may widen the end code
+    if w is not None:
+        codes.append(w)
+        widths.append(width)
+        n += 1
+        if n == 4094:
+            codes.append(256)
+            widths.append(width)
+            width = 9
+        elif n == 1 << width:
+            width += 1
+    codes.append(257)
+    widths.append(width)
+    codes, widths = np.array(codes, np.uint32), np.array(widths)
+    bits = ((codes[:, None] >> np.arange(11, -1, -1, dtype = np.uint32)) & 1).astype(np.uint8)
+    return np.packbits(bits[np.arange(12)[None, :] >= 12 - widths[:, None]]).tobytes()
+
+
+def encode_tiff(arr, dpi = None, compression = 'lzw', cmyk = False, icc = None, extra = (), description = None):
+    """uint8 (H,W,3) RGB, (H,W,4) RGBA with unassociated alpha, or with cmyk = True (H,W,4) CMYK -> baseline TIFF
+    bytes, little-endian, in strips, with the horizontal predictor where compressed. `compression` is 'lzw', which every
+    reader takes and journals such as PLOS ask for, 'deflate', faster and smaller, or 'none'. `dpi` is (x, y), `icc` an
+    ICC profile's bytes, which a CMYK TIFF names its press with, `extra` (tag, bytes) pairs of private tags, and
+    `description` the image's alt text, as ImageDescription in UTF-8, which libtiff and Pillow read back as given."""
+    if compression not in ('lzw', 'deflate', 'none'):
+        raise ValueError(f"compression is 'lzw', 'deflate', or 'none', got {compression!r}")
+    arr = np.ascontiguousarray(arr, dtype = np.uint8)
+    h, w, n = arr.shape
+    if not cmyk and n == 4 and arr[:, :, 3].min() == 255:
+        arr, n = np.ascontiguousarray(arr[:, :, :3]), 3
+    rows = max(1, (1 << 18) // (w * n))
+    strips = [arr[r:r + rows] for r in range(0, h, rows)]
+    if compression != 'none':
+        # Each sample less the one to its left, per row and channel, which leaves flat fills as runs of zeros
+        strips = [np.concatenate([s[:, :1], s[:, 1:] - s[:, :-1]], axis = 1) for s in strips]
+    pack = {'lzw': _lzw, 'deflate': lambda b: zlib.compress(b, 6), 'none': bytes}[compression]
+    with workers(THREADS) as pool:
+        bodies = list(pool.map(lambda s: pack(s.tobytes()), strips))
+    # The strips, then the directory, then what its entries cannot hold in four bytes, each on an even offset
+    at, offsets = 8, []
+    for b in bodies:
+        offsets.append(at)
+        at += len(b)
+    ifd = at + at % 2
+    rational = lambda v: (int(round(v * 1000)), 1000)
+    xres, yres = dpi or (72.0, 72.0)
+    # (tag, type, values), type 2 ASCII, 3 SHORT, 4 LONG, 5 RATIONAL, 7 UNDEFINED, in increasing order of tag
+    scheme = {'lzw': 5, 'deflate': 8, 'none': 1}[compression]
+    tags = [(256, 4, [w]), (257, 4, [h]), (258, 3, [8] * n), (259, 3, [scheme]),
+            (262, 3, [5 if cmyk else 2]), (273, 4, offsets), (277, 3, [n]), (278, 4, [rows]),
+            (279, 4, [len(b) for b in bodies]), (282, 5, [rational(xres)]), (283, 5, [rational(yres)]), (284, 3, [1]),
+            (296, 3, [2])]
+    tags += [(270, 2, description.encode('utf-8') + b'\x00')] if description else []
+    tags += [(317, 3, [2])] if compression != 'none' else []
+    tags += [(332, 3, [1])] if cmyk else []
+    tags += [(338, 3, [2])] if not cmyk and n == 4 else []
+    tags += [(34675, 7, icc)] if icc else []
+    tags = sorted(tags + [(tag, 7, data) for tag, data in extra], key = lambda t: t[0])
+    entries, spill, tail = [], [], ifd + 2 + 12 * len(tags) + 4
+    for tag, kind, values in tags:
+        raw = (bytes(values) if kind in (2, 7) else b''.join(struct.pack('<II', *v) for v in values) if kind == 5 else
+               struct.pack('<%d%s' % (len(values), 'H' if kind == 3 else 'I'), *values))
+        if len(raw) <= 4:
+            entries.append(struct.pack('<HHI', tag, kind, len(values)) + raw.ljust(4, b'\x00'))
+        else:
+            entries.append(struct.pack('<HHII', tag, kind, len(values), tail + sum(len(s) for s in spill)))
+            spill.append(raw + b'\x00' * (len(raw) % 2))
+    return b''.join([b'II*\x00', struct.pack('<I', ifd)] + bodies + [b'\x00' * (at % 2),
+                     struct.pack('<H', len(entries)), *entries, b'\x00' * 4] + spill)
 
 
 def _box_blur(a, radius, f = 1):
@@ -937,29 +1260,29 @@ def render(ops, width, height, scale_x = 1.0, scale_y = 1.0, background = None, 
                 on_grid = (np.diff(cols) == 1).all() and (np.diff(rows) == 1).all()
                 def pick(plane):
                     return plane[rows[0]:rows[-1] + 1, cols[0]:cols[-1] + 1] if on_grid else plane[rows][:, cols]
-                rgb = pick(np.frombuffer(op['rgb'], np.uint8).reshape(op['h'], op['w'], 3))
+                src = np.frombuffer(op['rgb'], np.uint8).reshape(op['h'], op['w'], 3)
                 alpha = op['alpha'] and pick(np.frombuffer(op['alpha'], np.uint8).reshape(op['h'], op['w']))
-                covered = rgb.shape[0] * rgb.shape[1] if alpha is None else np.count_nonzero(alpha)
+                size = len(rows) * len(cols)
+                covered = size if alpha is None else np.count_nonzero(alpha)
                 if not covered: continue
                 # A sparse layer, such as a few points stamped onto a page, blends only its covered pixels; gathering a
                 # pixel costs about eight times what blending one in the whole box does
-                if 8 * covered <= rgb.shape[0] * rgb.shape[1]:
+                if 8 * covered <= size:
                     ys, xs = np.nonzero(alpha)
                     a = _BYTES[alpha[ys, xs]] * op['fill_alpha']
-                    col = _BYTES[rgb[ys, xs]].T
+                    col = _BYTES[pick(src)[ys, xs]].T
                     ys += y0
                     xs += x0
                     img.buf[:3, ys, xs] = img.buf[:3, ys, xs] * (1 - a) + col * a
                     img.buf[3, ys, xs] = img.buf[3, ys, xs] * (1 - a) + a
                     continue
                 a = np.float32(op['fill_alpha']) if alpha is None else _BYTES[alpha] * op['fill_alpha']
-                # In place, plane by plane: the whole box, so temporaries cost more than the arithmetic
                 sub, rest = img.buf[:, y0:y1, x0:x1], 1 - a
-                for c in range(3):
+                # In place, the whole box, a plane per thread, each picking its own channel of the image
+                def plane(c):
                     sub[c] *= rest
-                    sub[c] += _BYTES[rgb[:, :, c]] * a
-                sub[3] *= rest
-                sub[3] += a
+                    sub[c] += _BYTES[pick(src[:, :, c])] * a if c < 3 else a
+                _in_threads(plane, range(4))
                 continue
             px, py = np.meshgrid(np.arange(x0, x1) + 0.5, np.arange(y0, y1) + 0.5)
             u, v = inv[0] * px + inv[2] * py + inv[4], inv[1] * px + inv[3] * py + inv[5]
@@ -987,6 +1310,6 @@ def render(ops, width, height, scale_x = 1.0, scale_y = 1.0, background = None, 
         rest = 1 - sub[3]
         def add(c):
             sub[c] += planes[c] * rest
-        with ThreadPoolExecutor(4) as pool:
+        with workers(4) as pool:
             list(pool.map(add, range(4)))
     return img.rgb(background)

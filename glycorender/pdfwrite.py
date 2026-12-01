@@ -1,5 +1,5 @@
 """Minimal PDF canvas: the subset of the reportlab API that render.py actually uses, stdlib only."""
-import os, zlib, math, struct, time, hashlib
+import base64, os, zlib, math, struct, time, hashlib
 from functools import lru_cache
 from io import BytesIO
 import numpy as np
@@ -249,6 +249,10 @@ class Canvas:
         # deflated by zlib as `packed`, its `mime` type, a `description`, and its `relationship` to the page (PDF 2.0's
         # AFRelationship: Source, Data, Alternative, Supplement, or Unspecified); readers list them as attachments
         self.attachments = []
+        # What the page shows, in words, for readers who cannot see it, and its language as a BCP 47 tag such as 'en-US'
+        # (see setAlt)
+        self.alt = None
+        self.lang = None
 
     # --- state ---
     def saveState(self):
@@ -399,6 +403,11 @@ class Canvas:
         self.info['Subject'] = v
     def setKeywords(self, v):
         self.info['Keywords'] = v
+    def setAlt(self, text, lang = 'en-US'):
+        """Alt text: the PDF becomes a tagged PDF whose page is one figure with `text` as its /Alt, in `lang`, as
+        screen readers and accessibility checkers look for, a PDF/X also carries it as its XMP description, and the SVG
+        holds it as its desc, with the title as its title, both named by the drawing's aria-labelledby."""
+        self.alt, self.lang = text, lang
 
     # --- backends ---
     def _effects(self):
@@ -415,7 +424,282 @@ class Canvas:
 
     def to_svg(self):
         from .svgout import emit
-        return emit(self.ops, self.width, self.height, *self._effects())
+        return emit(self.ops, self.width, self.height, *self._effects(), title = self.info.get('Title', '') if self.alt
+                    else '', desc = self.alt or '')
+
+    def to_eps(self, dpi = 300.0, title = '', creator = 'glycorender'):
+        """The page as Encapsulated PostScript (EPSF-3.0, LanguageLevel 3) bytes: shapes, gradients as smooth
+        shadings, and images as PostScript draws them, and text as text in its own TrueType font, a Type 42 subset of
+        the glyphs it uses, set glyph by glyph where the PDF sets it. PostScript has no transparency, so whatever is
+        translucent is flattened exactly: each region where such ops lie is drawn, with everything under them, as one
+        image at `dpi`, as the rasterizer draws it, in their place in the stack, and everything else stays vector, so
+        a page whose only translucency is a soft shadow under everything stays vector but for that. With `cmyk` set,
+        every color goes through it, as in the PDF."""
+        from . import raster
+        shadow, sticker = self._effects()
+        visible = []
+        for op in self.ops:
+            op = dict(op)
+            if op['kind'] in ('path', 'markers', 'strokes'):
+                op['fill'] = op['fill'] and (op['fill_alpha'] > 0 or bool(op.get('fill_grad')))
+                op['stroke'] = op['stroke'] and op['stroke_alpha'] > 0
+                if not (op['fill'] or op['stroke']):
+                    continue
+            elif op['fill_alpha'] <= 0 or op['kind'] == 'image' and op['alpha'] is not None and not any(op['alpha']):
+                continue
+            visible.append(op)
+        def clear(op):
+            if op['kind'] == 'image':
+                return op['fill_alpha'] < 1 or op['alpha'] is not None and op['alpha'].count(255) < len(op['alpha'])
+            if op['kind'] == 'text':
+                return op['fill_alpha'] < 1
+            grad = op.get('fill_grad')
+            return op['kind'] == 'strokes' or op['fill'] and (op['fill_alpha'] < 1 or bool(grad) and any(
+                c[3] < 1 for _, c in grad[2])) or op['stroke'] and op['stroke_alpha'] < 1
+        # Regions of translucent ops, each the op's box on the page, past a stroke by as far as a miter reaches, within
+        # its clips, merged where they meet, with the last such op each holds; with a shadow or a sticker, the page
+        flat = set(range(len(visible))) if shadow or sticker else {i for i, op in enumerate(visible) if clear(op)}
+        regions = [[0.0, 0.0, self.width, self.height, len(visible) - 1]] if (shadow or sticker) and visible else []
+        for i in sorted(flat) if not regions else ():
+            op, m = visible[i], visible[i]['ctm']
+            if op['kind'] == 'image':
+                pts = [(0, 0), (1, 0), (0, 1), (1, 1)]
+            elif op['kind'] == 'text':
+                run = op['ttf'].string_width(op['text'], op['size']) + op['char_space'] * len(op['text'])
+                pts = [(op['x'], op['y'] - 0.4 * op['size']), (op['x'] + run, op['y'] + 1.2 * op['size'])]
+            else:
+                pts = [(seg[j], seg[j + 1]) for seg in op['path'] for j in range(1, len(seg), 2)]
+                if op['kind'] == 'markers':
+                    pts = [(x + px, y + py) for x, y in zip(op['xs'], op['ys']) for px, py in pts]
+            grow = (max(op.get('widths') or [op['line_width']]) * 5 * math.sqrt(abs(m[0] * m[3] - m[1] * m[2]))
+                    if op.get('stroke') else 0.0) + 1.0
+            xs, ys = [m[0] * x + m[2] * y + m[4] for x, y in pts], [m[1] * x + m[3] * y + m[5] for x, y in pts]
+            box = [min(xs) - grow, min(ys) - grow, max(xs) + grow, max(ys) + grow]
+            for (bx, by, bw, bh), cm in op.get('clip') or ():
+                cx = [cm[0] * x + cm[2] * y + cm[4] for x in (bx, bx + bw) for y in (by, by + bh)]
+                cy = [cm[1] * x + cm[3] * y + cm[5] for x in (bx, bx + bw) for y in (by, by + bh)]
+                box = [max(box[0], min(cx)), max(box[1], min(cy)), min(box[2], max(cx)), min(box[3], max(cy))]
+            regions.append(box + [i])
+        merged = True
+        while merged:
+            merged = False
+            for a in range(len(regions)):
+                for b in range(a + 1, len(regions)):
+                    p, q = regions[a], regions[b]
+                    if p[0] <= q[2] and q[0] <= p[2] and p[1] <= q[3] and q[1] <= p[3]:
+                        regions[a] = [min(p[0], q[0]), min(p[1], q[1]), max(p[2], q[2]), max(p[3], q[3]),
+                                      max(p[4], q[4])]
+                        del regions[b]
+                        merged = True
+                        break
+                if merged:
+                    break
+        s = dpi / 72.0
+        paint = lambda rgb: ('%s %s %s setrgbcolor' % tuple(_fmt(v) for v in rgb) if self.cmyk is None else
+                             '%s %s %s %s setcmykcolor' % tuple(_fmt(round(float(v), 4))
+                                                                for v in self.cmyk(np.array([rgb], float))[0]))
+        def image(px, w, h, n):
+            # Rows from the top, deflated and in ASCII85, as PostScript's filters read them from the file itself, kept
+            # apart from the deflated page around them (a tuple), as data deflated twice only grows
+            data = base64.a85encode(zlib.compress(px, 6), wrapcol = 76).decode('ascii')
+            space = {3: '/DeviceRGB', 4: '/DeviceCMYK'}[n]
+            return ('%s setcolorspace << /ImageType 1 /Width %d /Height %d /BitsPerComponent 8 /Decode [%s] '
+                    '/ImageMatrix [%d 0 0 %d 0 %d] /DataSource currentfile /ASCII85Decode filter /FlateDecode filter '
+                    '>> image\n%s~>' % (space, w, h, ' '.join(['0 1'] * n), w, -h, h, data), )
+        def colors(px):
+            # Each color once through `cmyk`, as an image holds few beside its many pixels
+            if self.cmyk is None:
+                return px, 3
+            rgb = np.frombuffer(px, np.uint8).reshape(-1, 3)
+            found, back = np.unique(rgb[:, 0].astype(np.int32) << 16 | rgb[:, 1].astype(np.int32) << 8 | rgb[:, 2],
+                                    return_inverse = True)
+            cmyk = self.cmyk(np.stack([found >> 16, found >> 8 & 255, found & 255], 1) / 255.0)
+            return (np.clip(cmyk, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)[back.ravel()].tobytes(), 4
+        pictures = {}
+        for x0, y0, x1, y1, last in regions:
+            # On the output's pixel grid, within the page, everything up to the region's last translucent op drawn as
+            # the rasterizer draws it, moved so that the region's corner is the origin
+            x0, y0 = max(0.0, math.floor(x0 * s) / s), max(0.0, math.floor(y0 * s) / s)
+            x1, y1 = min(self.width, math.ceil(x1 * s) / s), min(self.height, math.ceil(y1 * s) / s)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            shift = (1, 0, 0, 1, -x0, -y0)
+            # Markers, which the rasterizer does not take, as a path each
+            below = [v for op in visible[:last + 1] for v in (
+                [dict(op, kind = 'path', ctm = _mul((1, 0, 0, 1, x, y), op['ctm'])) for x, y in zip(op['xs'], op['ys'])]
+                if op['kind'] == 'markers' else [op])]
+            moved = [dict(op, ctm = _mul(op['ctm'], shift), clip = op.get('clip') and tuple(
+                (box, _mul(m, shift)) for box, m in op['clip'])) for op in below]
+            px = raster.render(moved, x1 - x0, y1 - y0, s, s, (1.0, 1.0, 1.0), shadow, sticker)
+            h, w = px.shape[:2]
+            body, n = colors(np.ascontiguousarray(px[:, :, :3]).tobytes())
+            pictures.setdefault(last, []).extend([
+                'gsave %s %s translate %s %s scale' % (_fmt(x0), _fmt(y0), _fmt(x1 - x0), _fmt(y1 - y0)),
+                image(body, w, h, n), 'grestore'])
+        # Fonts of the text drawn as vector, each a Type 42 font over the subset of its glyphs, in encodings of 255
+        # glyphs each, as a PostScript font shows one byte per glyph
+        used = {}
+        for i, op in enumerate(visible):
+            if op['kind'] == 'text' and i not in flat:
+                used.setdefault(op['font'], (op['ttf'], set()))[1].update(op['ttf'].gid(ch) for ch in op['text'])
+        resources, codes = [], {}
+        for k, (name, (ttf, gids)) in enumerate(used.items()):
+            kept = sorted(g for g in gids if g < ttf.num_glyphs)
+            raw = subset(ttf, kept)
+            # The font as strings that end at tables or, in a large glyf, at glyphs, each with the extra byte that
+            # PostScript interpreters before 2013 expect, as no string may pass 65,535 bytes
+            count = struct.unpack('>H', raw[4:6])[0]
+            entries = sorted((struct.unpack('>4sIII', raw[12 + 16 * t:28 + 16 * t]) for t in range(count)),
+                             key = lambda e: e[2])
+            cuts, at = [0, 12 + 16 * count], {e[0]: e for e in entries}
+            for tag, _, offset, length in entries:
+                if tag == b'glyf' and length > 65000:
+                    lo = at[b'loca'][2]
+                    starts = struct.unpack('>%dI' % (at[b'loca'][3] // 4), raw[lo:lo + at[b'loca'][3]])
+                    base = prev = offset
+                    for v in starts:
+                        if offset + v - base > 65000:
+                            cuts.append(prev)
+                            base = prev
+                        prev = offset + v
+                cuts.append(offset + length + -length % 4)
+            cuts = sorted(set(min(c, len(raw)) for c in cuts))
+            sfnts = '\n'.join('<%s00>' % '\n'.join(raw[a:b].hex()[j:j + 72] for j in range(0, 2 * (b - a), 72))
+                              for a, b in zip(cuts, cuts[1:]) if b > a)
+            unit = ttf.units_per_em
+            resources.append('/VCS%d [\n%s\n] def' % (k, sfnts))
+            for part in range(0, len(kept), 255):
+                chunk, label = kept[part:part + 255], 'VC%d_%d+%s' % (k, part // 255, name)
+                for code, g in enumerate(chunk, 1):
+                    codes[name, g] = (label, code)
+                resources.append(
+                    '%%%%BeginResource: font %s\n11 dict begin\n/FontName /%s def\n/FontType 42 def\n'
+                    '/FontMatrix [1 0 0 1 0 0] def\n/FontBBox [%s] def\n/PaintType 0 def\n'
+                    '/Encoding 256 array 0 1 255 {1 index exch /.notdef put} for\n%s\nreadonly def\n'
+                    '/CharStrings %d dict dup begin /.notdef 0 def\n%s\nend readonly def\n/sfnts VCS%d def\n'
+                    'FontName currentdict end definefont pop\n%%%%EndResource' % (
+                        label, label, ' '.join(_fmt(v / unit) for v in ttf.bbox),
+                        '\n'.join('dup %d /g%d put' % (code, g) for code, g in enumerate(chunk, 1)), len(chunk) + 1,
+                        '\n'.join('/g%d %d def' % (g, g) for g in chunk), k))
+        # The page, op by op, each in its own graphics state, with its clips from the page's own user space
+        # Paths in one-letter operators of the file's own dictionary, as the PDF's are, on lines of up to 200 characters
+        verbs = {'m': '%s %s m', 'l': '%s %s l', 'c': '%s %s %s %s %s %s c', 'h': 'h'}
+        body, procedures = [], {}
+        for i, op in enumerate(visible):
+            if i not in flat:
+                out = ['gsave']
+                for (bx, by, bw, bh), cm in op.get('clip') or ():
+                    out.append('VCM setmatrix [%s] concat %s %s %s %s rectclip' % (
+                        ' '.join(_fmt(v) for v in cm), _fmt(bx), _fmt(by), _fmt(bw), _fmt(bh)))
+                out.append('VCM setmatrix' + ('' if tuple(op['ctm']) == (1, 0, 0, 1, 0, 0) else
+                                              ' [%s] concat' % ' '.join(_fmt(v) for v in op['ctm'])))
+                if op['kind'] == 'image':
+                    px, n = colors(op['rgb'])
+                    out.append(image(px, op['w'], op['h'], n))
+                elif op['kind'] == 'text':
+                    ttf, size = op['ttf'], op['size']
+                    gids = [ttf.gid(ch) for ch in op['text']]
+                    # Each glyph moves on by its advance, the spacing, and its kern with the next, as the PDF's TJ does
+                    steps = [ttf.width(g) * size / 1000.0 + op['char_space'] + (
+                        ttf.kern(g, gids[j + 1]) * size / ttf.units_per_em if j + 1 < len(gids) else 0.0)
+                        for j, g in enumerate(gids)]
+                    out.append(paint(op['fill_rgb']))
+                    out.append('%s %s moveto' % (_fmt(op['x']), _fmt(op['y'])))
+                    # Runs of glyphs of one encoding, each shown from where the last ended
+                    runs = []
+                    for j, g in enumerate(gids):
+                        label = codes[op['font'], g][0]
+                        if runs and runs[-1][0] == label:
+                            runs[-1][1].append(j)
+                        else:
+                            runs.append((label, [j]))
+                    for label, idx in runs:
+                        out.append('/%s %s selectfont <%s> [%s] xshow' % (
+                            label, _fmt(size), ''.join('%02X' % codes[op['font'], gids[j]][1] for j in idx),
+                            ' '.join(_fmt(round(steps[j], 4)) for j in idx)))
+                else:
+                    eo = 'eo' if op.get('even_odd') else ''
+                    lines, line = [], ''
+                    for seg in op['path']:
+                        word = verbs[seg[0]] % tuple(_fmt(v) for v in seg[1:])
+                        if line and len(line) + len(word) > 199:
+                            lines.append(line)
+                            line = ''
+                        line = line + ' ' + word if line else word
+                    shape = '\n'.join(lines + [line])
+                    draw = []
+                    grad = op.get('fill_grad') if op['fill'] else None
+                    if grad:
+                        # The shading painted through the shape as a clip, as in the PDF, its function inline
+                        kind, geo, stops = grad
+                        stops, space, channels = self._shade(stops)
+                        vals = ['[%s]' % ' '.join(_fmt(round(c[j], 4)) for j in channels) for _, c in stops]
+                        piece = '<< /FunctionType 2 /Domain [0 1] /C0 %s /C1 %s /N 1 >>'
+                        pieces = [piece % (vals[j], vals[j + 1]) for j in range(len(stops) - 1)] or [
+                            piece % (vals[0], vals[0])]
+                        bounds, prev = [], 0.0
+                        for o, _ in stops[1:-1]:
+                            prev = max(o, prev + 1e-6)
+                            bounds.append(prev)
+                        function = pieces[0] if len(pieces) == 1 else (
+                            '<< /FunctionType 3 /Domain [0 1] /Functions [%s] /Bounds [%s] /Encode [%s] >>' % (
+                                ' '.join(pieces), ' '.join(map(_fmt, bounds)), ' '.join(['0 1'] * len(pieces))))
+                        coords = ('%s %s 0 %s %s %s' % (_fmt(geo[0]), _fmt(geo[1]), _fmt(geo[0]), _fmt(geo[1]),
+                                                         _fmt(geo[2])) if kind == 'radial' else
+                                  ' '.join(_fmt(v) for v in geo))
+                        draw.append('gsave newpath\n%s\n%sclip newpath << /ShadingType %d /ColorSpace /Device%s '
+                                    '/Coords [%s] /Function %s /Extend [true true] >> shfill grestore' % (
+                                        shape, eo, 3 if kind == 'radial' else 2, space, coords, function))
+                    draw.append('newpath\n' + shape)
+                    if op['fill'] and not grad:
+                        draw.append(paint(op['fill_rgb']))
+                        draw.append('gsave %sfill grestore' % eo if op['stroke'] else '%sfill' % eo)
+                    if op['stroke']:
+                        draw.append(paint(op['stroke_rgb']))
+                        draw.append('%s setlinewidth %d setlinecap %d setlinejoin' % (
+                            _fmt(op['line_width']), op['cap'], op['join']))
+                        draw.append('[%s] %s setdash' % (' '.join(_fmt(v) for v in op['dash'][0]),
+                                                         _fmt(op['dash'][1])) if op['dash'] else '[] 0 setdash')
+                        draw.append('stroke')
+                    if op['kind'] == 'markers':
+                        # A marker drawn once as a procedure, as the PDF stores it once as a form, and called at each
+                        # point, its procedure defined where it is first used
+                        text = 'gsave translate\n%s\ngrestore' % '\n'.join(draw)
+                        if text not in procedures:
+                            procedures[text] = 'VK%d' % len(procedures)
+                            out.append('/%s {%s} bind def' % (procedures[text], text))
+                        calls = ['%s %s %s' % (_fmt(x), _fmt(y), procedures[text]) for x, y in zip(op['xs'], op['ys'])]
+                        out.extend(' '.join(calls[j:j + 8]) for j in range(0, len(calls), 8))
+                    else:
+                        out += ['gsave', *draw, 'grestore']
+                out.append('grestore')
+                body.extend(out)
+            body.extend(pictures.get(i, ()))
+        # The page in deflated runs, which PostScript runs through its own filters as it reads them, as a PDF's content
+        # is a deflated stream, with each image's own stream between them
+        page, run = [], []
+        for item in body + [()]:
+            if isinstance(item, str):
+                run.append(item)
+                continue
+            if run:
+                page += ['currentfile /ASCII85Decode filter /FlateDecode filter cvx exec',
+                         base64.a85encode(zlib.compress('\n'.join(run).encode('latin-1'), 9), wrapcol = 76).decode(
+                             'ascii') + '~>']
+            run = []
+            page += list(item)
+        w, h = self.width, self.height
+        name = title.replace('\\', '\\\\').replace('(', '\\(').replace(')', '\\)')
+        head = ['%!PS-Adobe-3.0 EPSF-3.0', '%%%%BoundingBox: 0 0 %d %d' % (math.ceil(w - 1e-6), math.ceil(h - 1e-6)),
+                '%%%%HiResBoundingBox: 0 0 %s %s' % (_fmt(w), _fmt(h)), '%%%%Creator: %s' % creator,
+                '%%%%Title: (%s)' % name, '%%LanguageLevel: 3', '%%Pages: 1']
+        fonts = ['font ' + r.split('\n')[0].split()[-1] for r in resources if r.startswith('%%BeginResource')]
+        head += ['%%%%DocumentSuppliedResources: %s' % '\n%%+ '.join(fonts)] if fonts else []
+        head += ['%%EndComments', '%%BeginProlog', '%%EndProlog', '%%BeginSetup', *resources, '%%EndSetup',
+                 '%%Page: 1 1', 'save 8 dict begin /VCM matrix currentmatrix def',
+                 '/m /moveto load def /l /lineto load def /c /curveto load def /h /closepath load def', *page,
+                 'end restore showpage', '%%Trailer', '%%EOF']
+        return ('\n'.join(head) + '\n').encode('latin-1')
 
     # --- PDF output ---
     def _path_bbox(self, path, grad):
@@ -538,6 +822,18 @@ class Canvas:
                         '<%s>] /BitsPerComponent 1 /Filter /FlateDecode /SMask %d 0 R /Length %d >>\nstream\n'
                         % (w, h, 'RGB' if self.cmyk is None else 'CMYK', color, smask, len(body))).encode() + body
                        + b'\nendstream')
+    def _shade(self, stops):
+        """A gradient's stops as a shading takes them, (stops, color space, channels): in RGB, or through `cmyk` with
+        each stretch between stops in four steps, so that a gradient through CMYK keeps to the one through RGB that it
+        stands for."""
+        if self.cmyk is None:
+            return stops, 'RGB', (0, 1, 2)
+        fine = [(o0 + (o1 - o0) * t / 4, tuple(a + (b - a) * t / 4 for a, b in zip(c0[:3], c1[:3])))
+                for (o0, c0), (o1, c1) in zip(stops[:-1], stops[1:]) for t in range(4)] + [(stops[-1][0],
+                                                                                            stops[-1][1][:3])]
+        cmyk = self.cmyk(np.array([c for _, c in fine], float))
+        return [(o, tuple(float(v) for v in c)) for (o, _), c in zip(fine, cmyk)], 'CMYK', (0, 1, 2, 3)
+
     def _shading_objects(self, out, grad, bbox, alpha):
         """Radial shading plus the luminosity soft mask that carries its per-stop alpha."""
         kind, geo, stops = grad
@@ -546,17 +842,7 @@ class Canvas:
             stype, coords = 3, '[%s %s 0 %s %s %s]' % (_fmt(cx), _fmt(cy), _fmt(cx), _fmt(cy), _fmt(r))
         else:
             stype, coords = 2, '[%s %s %s %s]' % tuple(_fmt(v) for v in geo)
-        if self.cmyk is None:
-            colors, space, channels = stops, 'RGB', (0, 1, 2)
-        else:
-            # Each stretch between stops in four steps, so that a gradient through CMYK keeps to the one through RGB
-            # that it stands for
-            fine = [(o0 + (o1 - o0) * t / 4, tuple(a + (b - a) * t / 4 for a, b in zip(c0[:3], c1[:3])))
-                    for (o0, c0), (o1, c1) in zip(stops[:-1], stops[1:]) for t in range(4)] + [(stops[-1][0],
-                                                                                                stops[-1][1][:3])]
-            cmyk = self.cmyk(np.array([c for _, c in fine], float))
-            colors, space, channels = [(o, tuple(float(v) for v in c)) for (o, _), c in zip(fine, cmyk)], 'CMYK', (
-                0, 1, 2, 3)
+        colors, space, channels = self._shade(stops)
         sh = out.add(('<< /ShadingType %d /ColorSpace /Device%s /Coords %s /Function %d 0 R /Extend [true true] >>'
                       % (stype, space, coords, _stop_function(out, colors, channels))).encode())
         # The op's alpha goes into the mask, not next to it as /ca, which MuPDF applies inside the mask as well as out
@@ -643,6 +929,9 @@ class Canvas:
         if shadow:
             xobj += '/Shadow %d 0 R' % self._shadow_object(out, shadow, sticker)
             body = 'q %s 0 0 %s 0 0 cm /Shadow Do Q\n' % (_fmt(self.width), _fmt(self.height)) + body
+        if self.alt:
+            # The whole page is the one marked figure that the structure tree's /Alt describes
+            body = '/Figure << /MCID 0 >> BDC\n' + body + '\nEMC'
         # Level 9 gains a percent or two over 6 at twice the time, which only a very large page would notice
         content = zlib.compress(body.encode('latin-1'), 9 if len(body) < 1 << 20 else 6)
         stream = out.add(b'<< /Length %d /Filter /FlateDecode >>\nstream\n' % len(content) + content + b'\nendstream')
@@ -665,17 +954,32 @@ class Canvas:
                  if clear else '')
         # PDF/X has the trimmed page say where it ends
         trim = ' /TrimBox [0 0 %s %s]' % (_fmt(self.width), _fmt(self.height)) if self.pdfx else ''
-        page = out.add(('<< /Type /Page /Parent %d 0 R /MediaBox [0 0 %s %s]%s /Resources %s /Contents %d 0 R%s >>'
-                        % (pages_ref, _fmt(self.width), _fmt(self.height), trim, res, stream, group)).encode())
+        page = out.add(('<< /Type /Page /Parent %d 0 R /MediaBox [0 0 %s %s]%s /Resources %s /Contents %d 0 R%s%s >>'
+                        % (pages_ref, _fmt(self.width), _fmt(self.height), trim, res, stream, group,
+                           ' /StructParents 0' if self.alt else '')).encode())
         out.set(pages_ref, ('<< /Type /Pages /Kids [%d 0 R] /Count 1 >>' % page).encode())
+        # Non-ASCII text strings go out as UTF-16BE with a BOM, so α, β, and → survive instead of becoming '?'
+        string = lambda v: (b'(%s)' % _esc(v.encode('ascii')) if v.isascii() else
+                            b'<FEFF%s>' % v.encode('utf-16-be').hex().upper().encode())
+        # A tagged PDF: a document element holding the page's one figure, with its alt text and box, which the page's
+        # marked content and the parent tree tie to its place in the content stream
+        tags = b' /Lang %s' % string(self.lang) if self.lang else b''
+        if self.alt:
+            tree, doc = out.reserve(), out.reserve()
+            figure = out.add(b'<< /Type /StructElem /S /Figure /P %d 0 R /Pg %d 0 R /K 0 /Alt %s /A << /O /Layout '
+                             b'/BBox [0 0 %s %s] >> >>' % (doc, page, string(self.alt), _fmt(self.width).encode(),
+                                                          _fmt(self.height).encode()))
+            out.set(doc, b'<< /Type /StructElem /S /Document /P %d 0 R /K [%d 0 R] >>' % (tree, figure))
+            out.set(tree, b'<< /Type /StructTreeRoot /K %d 0 R /ParentTree << /Nums [0 [%d 0 R]] >> '
+                          b'/ParentTreeNextKey 1 >>' % (doc, figure))
+            tags += b' /MarkInfo << /Marked true >> /StructTreeRoot %d 0 R' % tree
+            if self.info.get('Title') or (self.pdfx or {}).get('title'):
+                tags += b' /ViewerPreferences << /DisplayDocTitle true >>'
         if self.pdfx:
             # PDF/X is a print exchange of the page alone
             if self.attachments:
                 raise ValueError('A PDF/X carries no attachments; leave out either pdfx or attachments')
-            return self._save_pdfx(out, pages_ref, content)
-        # Non-ASCII text strings go out as UTF-16BE with a BOM, so α, β, and → survive instead of becoming '?'
-        string = lambda v: (b'(%s)' % _esc(v.encode('ascii')) if v.isascii() else
-                            b'<FEFF%s>' % v.encode('utf-16-be').hex().upper().encode())
+            return self._save_pdfx(out, pages_ref, content, tags)
         files = []
         for spec in self.attachments:
             packed = spec.get('packed') or zlib.compress(spec['data'], 6)
@@ -694,7 +998,7 @@ class Canvas:
         attached = (b' /Names << /EmbeddedFiles << /Names [%s] >> >> /AF [%s]' % (
             b' '.join(b'%s %d 0 R' % (string(n), ref) for n, ref in files),
             b' '.join(b'%d 0 R' % ref for _, ref in files)) if files else b'')
-        root = out.add(b'<< /Type /Catalog /Pages %d 0 R%s >>' % (pages_ref, attached))
+        root = out.add(b'<< /Type /Catalog /Pages %d 0 R%s%s >>' % (pages_ref, attached, tags))
         info = None
         if self.info:
             info = out.add(b'<< ' + b' '.join(b'/%s %s' % (k.encode(), string(v)) for k, v in self.info.items())
@@ -706,10 +1010,11 @@ class Canvas:
         else:
             with open(str(self.target), 'wb') as fh:
                 fh.write(data)
-    def _save_pdfx(self, out, pages_ref, content):
+    def _save_pdfx(self, out, pages_ref, content, tags):
         """The catalog, metadata, and trailer of a PDF/X-4 (ISO 15930-7): an output intent naming the registered
         print condition with its ICC profile, a title and dates kept alike in the Info dictionary and the XMP
-        metadata, the trapping left to the printer, and a document ID."""
+        metadata, with the alt text as its description, the trapping left to the printer, a document ID, and the
+        catalog's `tags` of a tagged PDF."""
         spec = self.pdfx
         stamp = time.gmtime(spec.get('date') or int(os.environ.get('SOURCE_DATE_EPOCH', time.time())))
         title = spec.get('title') or self.info.get('Title') or 'Figure'
@@ -729,18 +1034,21 @@ class Canvas:
                'xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:pdf="http://ns.adobe.com/pdf/1.3/" '
                'xmlns:xmpMM="http://ns.adobe.com/xap/1.0/mm/" xmlns:pdfxid="http://www.npes.org/pdfx/ns/id/">'
                '<dc:format>application/pdf</dc:format><dc:title><rdf:Alt><rdf:li xml:lang="x-default">%s</rdf:li>'
-               '</rdf:Alt></dc:title><xmp:CreateDate>%s</xmp:CreateDate><xmp:ModifyDate>%s</xmp:ModifyDate>'
+               '</rdf:Alt></dc:title>%s<xmp:CreateDate>%s</xmp:CreateDate><xmp:ModifyDate>%s</xmp:ModifyDate>'
                '<xmp:MetadataDate>%s</xmp:MetadataDate><xmp:CreatorTool>%s</xmp:CreatorTool>'
                '<pdf:Producer>glycorender</pdf:Producer><pdf:Trapped>False</pdf:Trapped>'
                '<xmpMM:DocumentID>uuid:%s</xmpMM:DocumentID><xmpMM:InstanceID>uuid:%s</xmpMM:InstanceID>'
                '<xmpMM:RenditionClass>default</xmpMM:RenditionClass><xmpMM:VersionID>1</xmpMM:VersionID>'
                '<pdfxid:GTS_PDFXVersion>PDF/X-4</pdfxid:GTS_PDFXVersion></rdf:Description></rdf:RDF></x:xmpmeta>\n'
-               '<?xpacket end="w"?>' % (escape(title), when, when, when, escape(spec.get('creator', 'glycorender')),
+               '<?xpacket end="w"?>' % (escape(title), '<dc:description><rdf:Alt><rdf:li xml:lang="%s">%s</rdf:li>'
+                                        '</rdf:Alt></dc:description>' % (escape(self.lang or 'x-default'),
+                                                                          escape(self.alt)) if self.alt else '',
+                                        when, when, when, escape(spec.get('creator', 'glycorender')),
                                         '%s-%s-%s-%s-%s' % (ident[:8], ident[8:12], ident[12:16], ident[16:20],
                                                             ident[20:]), ident)).encode('utf-8')
         meta = out.add(b'<< /Type /Metadata /Subtype /XML /Length %d >>\nstream\n' % len(xmp) + xmp + b'\nendstream')
-        root = out.add(('<< /Type /Catalog /Pages %d 0 R /OutputIntents [%d 0 R] /Metadata %d 0 R >>'
-                        % (pages_ref, intent, meta)).encode())
+        root = out.add(('<< /Type /Catalog /Pages %d 0 R /OutputIntents [%d 0 R] /Metadata %d 0 R'
+                        % (pages_ref, intent, meta)).encode() + tags + b' >>')
         date = time.strftime("D:%Y%m%d%H%M%SZ", stamp)
         info = out.add(('<< /Title %s /Creator %s /Producer (glycorender) /CreationDate (%s) /ModDate (%s) '
                         '/Trapped /False /GTS_PDFXVersion (PDF/X-4) >>' % (text(title), text(spec.get(

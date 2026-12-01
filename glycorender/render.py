@@ -858,6 +858,7 @@ def _render_svg_to_pdf_canvas(svg_data: str,
         c.setAuthor("GlycoDraw")
         c.setSubject("Glycan Visualization")
         c.setKeywords(f"glycan;carbohydrate;glycowork;Description: {current_alt_text}")
+        c.setAlt(current_alt_text)
     elem_ctm = element_transforms(root)
     in_defs = {id(node) for defs in root.iter(_SVG + 'defs') for node in defs.iter()}
     all_paths, all_gradients = extract_defs(root, in_defs, elem_ctm)

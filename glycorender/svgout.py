@@ -2,6 +2,7 @@
 import re
 import zlib
 from collections import Counter
+from xml.sax.saxutils import escape
 from .pdfwrite import _fmt, _inv, _mul
 
 # Stands for what the ids of a document start with until its text is known: they must differ between documents pasted
@@ -97,7 +98,10 @@ def _filter(shadow, name):
                            _fmt(shadow['blur']), _hex(shadow['color']), _fmt(shadow['alpha'])))
 
 
-def emit(ops, width, height, shadow = None, sticker = None):
+def emit(ops, width, height, shadow = None, sticker = None, title = '', desc = ''):
+    """SVG text of a display list on a page of `width` by `height` points. A `title` and a `desc` go first inside the
+    root, which names them with aria-labelledby and takes role="img", so that a screen reader announces the drawing as
+    one image with that name and description."""
     body, grads, shapes = [], {}, []
     prefix = _PREFIX
     for op in ops:
@@ -181,9 +185,13 @@ def emit(ops, width, height, shadow = None, sticker = None):
         defs = '<defs>%s</defs>\n' % defs
     # A sharp miter stays one in a browser as in the PNG and the PDF, whose limit is 10 where SVG's default is 4
     miter = any(op['kind'] == 'path' and op['stroke'] and not op['join'] and len(op['path']) > 2 for op, _ in shapes)
+    said = [(k, v) for k, v in (('title', title), ('desc', desc)) if v]
+    label = ' role="img" aria-labelledby="%s"' % ' '.join(prefix + k for k, _ in said) if said else ''
+    defs = ''.join('<%s id="%s%s">%s</%s>\n' % (k, prefix, k, escape(v), k) for k, v in said) + defs
     doc = ('<?xml version="1.0" encoding="UTF-8"?>\n'
-           '<svg xmlns="http://www.w3.org/2000/svg" width="%s" height="%s" viewBox="0 0 %s %s"%s>\n'
+           '<svg xmlns="http://www.w3.org/2000/svg" width="%s" height="%s" viewBox="0 0 %s %s"%s%s>\n'
            '%s<g transform="matrix(%s)">\n%s\n</g>\n</svg>\n'
-           % (_fmt(width), _fmt(height), _fmt(width), _fmt(height), ' stroke-miterlimit="10"' if miter else '', defs,
+           % (_fmt(width), _fmt(height), _fmt(width), _fmt(height), ' stroke-miterlimit="10"' if miter else '', label,
+              defs,
               ' '.join(_fmt(v) for v in _mul(common, (1.0, 0.0, 0.0, -1.0, 0.0, height))), '\n'.join(body)))
     return doc.replace(_PREFIX, 'grad%08x_' % zlib.crc32(doc.encode()))
