@@ -1,6 +1,6 @@
 """Minimal SVG builder for GlycoDraw, in place of drawsvg: the element types glycowork draws with, written out byte for
 byte as drawsvg 2.4 writes them, so render.py parses exactly the SVG it always has."""
-from xml.sax.saxutils import escape
+from html import escape
 
 
 class Element:
@@ -71,7 +71,7 @@ class TSpan(Element):
     has_content = True
     def __init__(self, text, **args):
         super().__init__(**args)
-        self.escaped_text = escape(text)
+        self.escaped_text = escape(text, quote = False)
 
 
 class TextPath(Element):
@@ -96,7 +96,7 @@ class Text(Element):
             line_offset -= line_height * (len(lines) - 1) / 2
         anchor = kwargs.get('text_anchor') if path is not None else None
         super().__init__(x=x, y=y, font_size=font_size, **kwargs)
-        self.escaped_text = escape(lines[0]) if single else ''
+        self.escaped_text = escape(lines[0], quote = False) if single else ''
         if path is None and not single:
             for i, line in enumerate(lines):
                 self.append(TSpan(line, x=x, dy=f'{line_offset if i == 0 else line_height}em'))

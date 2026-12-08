@@ -1,5 +1,5 @@
 """Tests for glycorender: the SVG subset GlycoDraw emits, and the PNG/PDF/SVG backends."""
-import base64, importlib.metadata, math, os, re, shutil, struct, threading, zlib
+import base64, importlib.metadata, math, os, re, shutil, struct, subprocess, sys, threading, zlib
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -1118,6 +1118,15 @@ def test_the_version_is_read_when_asked_for():
         assert glycorender.__version__ == '0.0.0+local'
     with pytest.raises(AttributeError):
         glycorender.no_such_name
+
+
+def test_building_a_drawing_loads_no_renderer():
+    # GlycoDraw builds every drawing with svgdraw, and renders only when saving one
+    code = ("import sys; from glycorender import svgdraw; "
+            "assert not {'glycorender.render', 'glycorender.svgin', 'xml.sax'} & set(sys.modules); "
+            "import glycorender; assert glycorender.convert_svg_to_png.__module__ == 'glycorender.render'")
+    subprocess.run([sys.executable, '-c', code], check = True)
+    assert svgdraw.Text('a<b & c>d', 10, 0, 0).escaped_text == 'a&lt;b &amp; c&gt;d'
 
 
 def _cmyk_canvas():
