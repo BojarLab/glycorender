@@ -86,9 +86,6 @@ def test_pdf_subset_font_is_tagged_by_its_glyph_set(tmp_path):
 
 
 def test_gpos_kerning_takes_the_first_subtable_and_adds_up_lookups():
-    font = ttf.TTF(os.path.join(os.path.dirname(ttf.__file__), 'fonts', 'Comfortaa-Regular.ttf'))
-    # Comfortaa lists 'Q.' as an exception (-60) ahead of the class kerning, which would give it +10
-    assert font.kern(font.gid('Q'), font.gid('.')) == -60
     # A GPOS whose kern feature has two lookups for glyphs 1 and 2: -30 then +5 in the first, -20 in the second
     pair_pos = lambda adj: struct.pack('>6H2Hh3H', 1, 18, 4, 0, 1, 12, 1, 2, adj, 1, 1, 1)
     lookup = lambda *adjs: (struct.pack('>3H', 2, 0, len(adjs)) + struct.pack(
@@ -100,7 +97,7 @@ def test_gpos_kerning_takes_the_first_subtable_and_adds_up_lookups():
 
 
 def test_a_font_without_a_stated_cap_height_takes_the_top_of_h(tmp_path):
-    path = os.path.join(os.path.dirname(ttf.__file__), 'fonts', 'Comfortaa-Regular.ttf')
+    path = os.path.join(os.path.dirname(ttf.__file__), 'fonts', 'Pyranova-Regular.ttf')
     font, data = ttf.TTF(path), bytearray(open(path, 'rb').read())
     # Cut the OS/2 table to version 1's 86 bytes, as Century Gothic's is, so that it states no cap height
     record = 12 + 16 * next(i for i in range(struct.unpack('>H', data[4:6])[0])

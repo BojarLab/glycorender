@@ -443,7 +443,7 @@ def _viewbox(root, width=None, height=None):
     return (sx, 0.0, 0.0, sy, -vb[0] * sx, -vb[1] * sy)
 
 
-def build(svg_data, target, font=('Comfortaa', 'Comfortaa-Bold')):
+def build(svg_data, target, font=('Pyranova', 'Pyranova-Bold')):
     """Render an SVG document into a pdfwrite Canvas in document order."""
     root = parse_xml(svg_data)
     vb = [float(v) for v in _NUM.findall(root.get('viewBox', ''))]

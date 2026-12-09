@@ -798,7 +798,7 @@ def process_text_elements(c, root, all_paths, font_to_use, elem_ctm = None):
 
 
 def register_bundled_fonts():
-    """Register bundled Comfortaa font, or Century Gothic, if available."""
+    """Register Century Gothic where it is installed, else the bundled Pyranova, which has Century Gothic's metrics."""
     # Common Century Gothic filenames across platforms
     century_gothic_variations = [
         # Windows standard names
@@ -822,11 +822,11 @@ def register_bundled_fonts():
             return 'CenturyGothic'
         except (OSError, LookupError, ValueError, struct.error):
             continue  # this Century Gothic filename is absent or unreadable; try the next
-    font_name = 'Comfortaa'
+    font_name = 'Pyranova'
     # Get the location of this module file and navigate to fonts directory
     this_dir = Path(__file__).parent / 'fonts'
-    font_regular = this_dir / 'Comfortaa-Regular.ttf'
-    font_bold = this_dir / 'Comfortaa-Bold.ttf'
+    font_regular = this_dir / 'Pyranova-Regular.ttf'
+    font_bold = this_dir / 'Pyranova-Bold.ttf'
     pdfmetrics.registerFont(TTFont(font_name, str(font_regular)))
     pdfmetrics.registerFont(TTFont(f'{font_name}-Bold', str(font_bold)))
     pdfmetrics.registerFontFamily(font_name, normal=font_name, bold=f'{font_name}-Bold')
