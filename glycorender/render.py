@@ -345,7 +345,7 @@ def draw_text_on_path(c, text, path_points, offset_percent, font_name, font_size
     target_length = total_length * (offset_percent / 100.0)
     x, y, angle = point_at_length(path_points, target_length)
     actual_font = font_name + '-Bold' if is_bold else font_name
-    # Ring labels ('f', 'Df', 'Lf', ...) sit centered on the symbol, and their furanose f gets a faked italic, since the label font ships none
+    # Ring labels ('f', 'Df', 'Lf', ...) sit centered on the symbol, and their furanose f is set in the family's italic
     italic_f = text.endswith('f') and abs(offset_y - 0.5 * font_size) < 0.01
     char_space = 0 if italic_f else 0.05 * font_size  # tracking scales with the label, so a larger dim does not squeeze it
     c.saveState()
@@ -368,8 +368,19 @@ def draw_text_on_path(c, text, path_points, offset_percent, font_name, font_size
     if italic_f:
         c.drawString(0, 0, text[:-1])
         c.translate(pdfmetrics.stringWidth(text[:-1], actual_font, font_size), 0)
-        # Positive skew for forward lean; only a lone f is pulled back to stay centered, after a letter it would collide
-        c.transform(1, 0, 0.3, 1, -0.3 * font_size / 2 if text == 'f' else 0, 0)
+        face = svgin.italic_of(actual_font)
+        if face:
+            # The family's own italic f, whose advance is the upright's; a lone f's ink goes where the upright f's sits,
+            # so it stays centered on its symbol, while after a letter it keeps its place in the label
+            if text == 'f':
+                middle = [(lambda xs: (min(xs) + max(xs)) / 2 / t.units_per_em)(
+                    [a[i] for _, a in t.outline(t.gid('f')) for i in range(0, len(a), 2)])
+                    for t in (pdfmetrics.fonts[actual_font].ttf, pdfmetrics.fonts[face].ttf)]
+                c.translate((middle[0] - middle[1]) * font_size, 0)
+            c.setFont(face, font_size)
+        else:
+            # Without an italic face the upright f leans; only a lone f is pulled back to stay centered
+            c.transform(1, 0, svgin.ITALIC, 1, -svgin.ITALIC * font_size / 2 if text == 'f' else 0, 0)
         c.drawString(0, 0, 'f')
     else:
         c.drawString(0, 0, text, charSpace = char_space)
@@ -798,39 +809,42 @@ def process_text_elements(c, root, all_paths, font_to_use, elem_ctm = None):
 
 
 def register_bundled_fonts():
-    """Register Century Gothic where it is installed, else the bundled Pyranova, which has Century Gothic's metrics."""
-    # Common Century Gothic filenames across platforms
+    """Register Century Gothic where it is installed, else the bundled Pyranova, which has Century Gothic's metrics, each
+    with its own italics where they are there (`svgin.italic_of`), so that italic never brings another family in."""
+    # Common Century Gothic filenames across platforms: regular, bold, italic, and bold italic
     century_gothic_variations = [
         # Windows standard names
-        ('GOTHIC.TTF', 'GOTHICB.TTF'),
-        ('gothic.ttf', 'gothicb.ttf'),
+        ('GOTHIC.TTF', 'GOTHICB.TTF', 'GOTHICI.TTF', 'GOTHICBI.TTF'),
         # macOS/Linux possible names
-        ('Century Gothic.ttf', 'Century Gothic Bold.ttf'),
-        ('CenturyGothic.ttf', 'CenturyGothic-Bold.ttf'),
-        ('CenturyGothic-Regular.ttf', 'CenturyGothic-Bold.ttf'),
+        ('Century Gothic.ttf', 'Century Gothic Bold.ttf', 'Century Gothic Italic.ttf', 'Century Gothic Bold Italic.ttf'),
+        ('CenturyGothic.ttf', 'CenturyGothic-Bold.ttf', 'CenturyGothic-Italic.ttf', 'CenturyGothic-BoldItalic.ttf'),
+        ('CenturyGothic-Regular.ttf', 'CenturyGothic-Bold.ttf', 'CenturyGothic-Italic.ttf',
+         'CenturyGothic-BoldItalic.ttf'),
         # Other variations
-        ('century_gothic.ttf', 'century_gothic_bold.ttf'),
-        ('CenturyGothic.ttf', 'CenturyGothicBold.ttf')
+        ('century_gothic.ttf', 'century_gothic_bold.ttf', 'century_gothic_italic.ttf', 'century_gothic_bold_italic.ttf'),
+        ('CenturyGothic.ttf', 'CenturyGothicBold.ttf', 'CenturyGothicItalic.ttf', 'CenturyGothicBoldItalic.ttf')
     ]
-    # Try to register Century Gothic with various filenames
-    for regular_name, bold_name in century_gothic_variations:
+    # Try to register Century Gothic with various filenames (the font search ignores case)
+    for regular_name, bold_name, italic_name, bold_italic_name in century_gothic_variations:
         try:
-            # Try with just the filename
             pdfmetrics.registerFont(TTFont('CenturyGothic', regular_name))
             pdfmetrics.registerFont(TTFont('CenturyGothic-Bold', bold_name))
-            pdfmetrics.registerFontFamily('CenturyGothic', normal='CenturyGothic', bold='CenturyGothic-Bold')
-            return 'CenturyGothic'
         except (OSError, LookupError, ValueError, struct.error):
             continue  # this Century Gothic filename is absent or unreadable; try the next
-    font_name = 'Pyranova'
-    # Get the location of this module file and navigate to fonts directory
+        # Its italics where installed beside it; without them, italic leans the upright face (svgin.ITALIC)
+        try:
+            italic, bold_italic = TTFont('CenturyGothic-Italic', italic_name), TTFont('CenturyGothic-BoldItalic',
+                                                                                      bold_italic_name)
+            pdfmetrics.registerFont(italic)
+            pdfmetrics.registerFont(bold_italic)
+        except (OSError, LookupError, ValueError, struct.error):
+            pass
+        return 'CenturyGothic'
     this_dir = Path(__file__).parent / 'fonts'
-    font_regular = this_dir / 'Pyranova-Regular.ttf'
-    font_bold = this_dir / 'Pyranova-Bold.ttf'
-    pdfmetrics.registerFont(TTFont(font_name, str(font_regular)))
-    pdfmetrics.registerFont(TTFont(f'{font_name}-Bold', str(font_bold)))
-    pdfmetrics.registerFontFamily(font_name, normal=font_name, bold=f'{font_name}-Bold')
-    return font_name
+    for name, file in (('Pyranova', 'Regular'), ('Pyranova-Bold', 'Bold'), ('Pyranova-Italic', 'Italic'),
+                       ('Pyranova-BoldItalic', 'BoldItalic')):
+        pdfmetrics.registerFont(TTFont(name, str(this_dir / f'Pyranova-{file}.ttf')))
+    return 'Pyranova'
 
 
 # Register bundled font

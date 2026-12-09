@@ -109,6 +109,53 @@ def test_a_font_without_a_stated_cap_height_takes_the_top_of_h(tmp_path):
     assert old.cap_height == struct.unpack('>h', old.data[at + 8:at + 10])[0] == font.cap_height < old.ascent
 
 
+def test_the_snfg_font_shapes_names_and_linkages_into_colored_symbols():
+    font = ttf.TTF(os.path.join(os.path.dirname(ttf.__file__), 'fonts', 'PyranovaSNFG-Regular.ttf'))
+    shaped = font.shape('Neu5Ac(a2-3)Gal(b1-4)GlcNAc')
+    # Three symbols and two bonds: a symbol before a bond carries its stub, a bond before a symbol reaches it
+    assert len(shaped) == 5 and shaped != font.shape('Neu5Ac Gal GlcNAc')
+    ligatures = font.ligatures()
+    spelled = lambda gid: ''.join(chr(next(c for c, g in font.cmap.items() if g == part)) for part in ligatures[gid])
+    assert spelled(font.shape('Neu5Ac')[0]) == 'Neu5Ac' and font.shape('(a2-3)') == font.shape('(\u03b12-3)')
+    assert spelled(font.shape('(a2-3)')[0]) in ('(a2-3)', '(\u03b12-3)')
+    # A symbol by its private-use character: Fuc is the red triangle, dHex in red, with the text color for its outline
+    fuc = font.shape('\ue089')
+    assert fuc == font.shape('Fuc') and len(fuc) == 1
+    paints = [rgb for _, rgb in font.layers(fuc[0])]
+    assert None in paints and any(rgb and rgb[0] > 0.7 and rgb[1] < 0.3 for rgb in paints)
+    assert font.layers(font.gid('A')) == [] and font.shape('Fuc x')[1:] == font.shape(' x')
+    # A trailing bond keeps to its own advance, and text around symbols stays text
+    assert font.shape('Gal(b1-4)') != font.shape('Gal(b1-4)Glc')[:2] and font.shape('ab') == [font.gid('a'),
+                                                                                                font.gid('b')]
+
+
+def test_a_web_subset_holds_only_its_characters_and_reads_as_the_font(tmp_path):
+    path = os.path.join(os.path.dirname(ttf.__file__), 'fonts', 'Pyranova-Regular.ttf')
+    font, text = ttf.TTF(path), 'Neu5Ac(\u03b12-3)Gal \u00c4'
+    sfnt, woff = ttf.subset_web(font, text, woff = False), ttf.subset_web(font, text)
+    assert woff[:4] == b'wOFF' and len(woff) < len(sfnt) < 10000
+    # Every table's checksum, and the font's own, as a browser's sanitizer checks them
+    total = lambda blob: sum(struct.unpack('>%dI' % -(-len(blob) // 4), blob + b'\x00' * (-len(blob) % 4))) & 0xFFFFFFFF
+    count = struct.unpack('>H', sfnt[4:6])[0]
+    for i in range(count):
+        tag, checksum, at, length = struct.unpack('>4sIII', sfnt[12 + 16 * i:28 + 16 * i])
+        table = bytearray(sfnt[at:at + length])
+        if tag == b'head':
+            table[8:12] = b'\x00' * 4
+        assert total(bytes(table)) == checksum
+    assert total(sfnt) == 0xB1B0AFBA
+    # The WOFF's tables inflate to the TrueType font's
+    for i in range(count):
+        tag, at, packed, length, checksum = struct.unpack('>4sIIII', woff[44 + 20 * i:64 + 20 * i])
+        table = woff[at:at + packed]
+        table = zlib.decompress(table) if packed < length else table
+        assert table == sfnt[struct.unpack('>I', sfnt[20 + 16 * i:24 + 16 * i])[0]:][:length]
+    (tmp_path / 'small.ttf').write_bytes(sfnt)
+    small = ttf.TTF(str(tmp_path / 'small.ttf'))
+    assert sorted(small.cmap) == sorted({ord(ch) for ch in text})
+    assert all(small.width(small.gid(ch)) == font.width(font.gid(ch)) for ch in text)
+
+
 def test_symbols_and_bond_are_drawn():
     img = _pixels(_canvas())
     assert img[:, :, 3].max() == 255
@@ -420,7 +467,23 @@ def test_ring_label_at_the_origin_is_drawn():
     svg = SNFG_SVG.replace('</defs>', carrier).replace('</g>', label)
     texts = [op for op in _render_svg_to_pdf_canvas(svg, None).ops if op['kind'] == 'text']
     assert [op['text'] for op in texts] == ['b3', 'L', 'f']
-    assert texts[2]['ctm'][2] != 0  # the furanose f is skewed into a faked italic
+    # The furanose f is set in the italic of the label's own family, upright in its frame
+    assert texts[2]['font'] == svgin.italic_of(texts[1]['font']) == font_to_use + '-Italic'
+    assert texts[2]['ttf'].mac_style & 2 and texts[2]['ctm'][2] == 0
+    # A lone f's ink sits where the upright f's would, centered on its symbol; a family without an italic face leans
+    # its upright f by Century Gothic Italic's angle instead
+    lone = svg.replace('>Lf<', '>f<')
+    f = next(op for op in _render_svg_to_pdf_canvas(lone, None).ops if op.get('text') == 'f')
+    italic = pdfmetrics.fonts.pop(font_to_use + '-Italic')
+    try:
+        leaned = next(op for op in _render_svg_to_pdf_canvas(lone, None).ops if op.get('text') == 'f')
+    finally:
+        pdfmetrics.fonts[italic.name] = italic
+    assert leaned['font'] == font_to_use and leaned['ctm'][2] == pytest.approx(math.tan(math.radians(7.6)))
+    middle = lambda t: (lambda xs: (min(xs) + max(xs)) / 2 / t.units_per_em * 15.0)(
+        [a[i] for _, a in t.outline(t.gid('f')) for i in range(0, len(a), 2)])
+    upright = leaned['ctm'][4] + svgin.ITALIC * 15.0 / 2
+    assert f['ctm'][4] + middle(f['ttf']) == pytest.approx(upright + middle(leaned['ttf']))
 
 
 def test_svgdraw_writes_what_drawsvg_wrote():
@@ -912,9 +975,10 @@ def test_svgin_reads_the_font_shorthand():
     op = _built("""<text x="5" y="5" style="font: italic bold 14.5px 'DejaVu Sans'">a</text>"""
                 """<text x="5" y="5" style="font: 8px 'DejaVu Sans'">a</text>"""
                 """<text x="5" y="5" style="font: oblique 9px 'Bold Face'">a</text>""").ops
-    assert op[0]['size'] == 14.5 and op[0]['font'].endswith('-Bold') and op[0]['ctm'][2] != 0
-    assert op[1]['size'] == 8 and not op[1]['font'].endswith('-Bold') and op[1]['ctm'][2] == 0
-    assert op[2]['size'] == 9 and not op[2]['font'].endswith('-Bold') and op[2]['ctm'][2] != 0
+    # Italic and oblique take the family's italic faces, bold or not
+    assert op[0]['size'] == 14.5 and op[0]['font'].endswith('-BoldItalic') and op[0]['ctm'][2] == 0
+    assert op[1]['size'] == 8 and op[1]['font'] in ('Pyranova', font_to_use) and op[1]['ctm'][2] == 0
+    assert op[2]['size'] == 9 and op[2]['font'] == svgin.italic_of(op[1]['font']) and op[2]['ctm'][2] == 0
 
 
 def test_svgin_tspans_follow_the_text_before_them():
@@ -925,7 +989,7 @@ def test_svgin_tspans_follow_the_text_before_them():
     x0 = 50 - (w('D') + w('f')) / 2
     assert op[0]['ctm'][4] == pytest.approx(x0) and op[0]['ctm'][5] == pytest.approx(80) and op[0]['ctm'][2] == 0
     assert op[1]['ctm'][4] == pytest.approx(x0 + w('D')) and op[1]['ctm'][5] == pytest.approx(80)
-    assert op[1]['ctm'][2] != 0
+    assert op[1]['font'] == svgin.italic_of(op[0]['font']) and op[1]['ctm'][2] == 0
     # A lone tspan takes its parent's position, and text after a tspan carries on from it
     op = _built('<text x="10" y="20" font-size="10"><tspan>a</tspan>b</text>').ops
     assert [o['text'] for o in op] == ['a', 'b']

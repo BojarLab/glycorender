@@ -18,6 +18,8 @@ A bespoke SVG to PDF/PNG renderer for the GlycoDraw platform, specialized in acc
 - Gradient fills for circles and shapes
 - Precise connection path rendering between glycan elements
 - Support for various SVG path commands
+- Text in Century Gothic wherever it is installed, and elsewhere in the bundled Pyranova, which takes exactly Century Gothic's room, so a drawing lays out alike on every machine
+- Pyranova SNFG, a color font of the Symbol Nomenclature for Glycans: monosaccharide names and linkages typed in it, such as `Neu5Ac(a2-3)Gal(b1-4)GlcNAc`, become symbols joined by labeled bonds, as GlycoDraw draws them, in browsers, viscose labels, and Word
 
 ## Installation
 

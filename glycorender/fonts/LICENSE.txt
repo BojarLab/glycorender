@@ -4,6 +4,8 @@ Copyright 2026 The Pyranova Authors. Derived from TeX Gyre Adventor, copyright 2
 
 Pyranova is a modified version of TeX Gyre Adventor, metric-compatible with Century Gothic, with its fonts renamed as the license requests. It is licensed under the GUST Font License, which is the LaTeX Project Public License version 1.3c or later, copied below.
 
+Manifest, as the license requests: Pyranova-Regular.ttf, Pyranova-Bold.ttf, Pyranova-Italic.ttf, and Pyranova-BoldItalic.ttf (fonts Pyranova, Pyranova Bold, Pyranova Italic, and Pyranova Bold Italic) derive from texgyreadventor-regular.otf, -bold.otf, -italic.otf, and -bolditalic.otf (TeX Gyre Adventor 2.501). Their outlines were rescaled, refitted, and respaced to Century Gothic's metrics, and characters Century Gothic has and Adventor lacks were built from Adventor's own parts. PyranovaSNFG-Regular.ttf (font Pyranova SNFG) is Pyranova's Latin, Greek, punctuation, scripts, arrows, and math, with the symbols of the Symbol Nomenclature for Glycans added in color, drawn as glycowork's GlycoDraw draws them.
+
 % This is a preliminary version (2006-09-30), barring acceptance from
 % the LaTeX Project Team and other feedback, of the GUST Font License.
 % (GUST is the Polish TeX Users Group, http://www.gust.org.pl)

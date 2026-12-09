@@ -12,6 +12,15 @@ from .pdfwrite import pdfmetrics
 _ENTITY_DECL = re.compile(r'<!ENTITY', re.I)
 _NUM = re.compile(r'[-+]?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?')
 _CMD = re.compile(r'([MmLlHhVvCcSsQqTtAaZz])')
+# Century Gothic Italic's angle, at which the upright face leans where a family has no italic face registered
+ITALIC = math.tan(math.radians(7.6))
+
+
+def italic_of(name):
+    """The italic face registered beside a regular or bold face ('X-Italic' for 'X', 'X-BoldItalic' for 'X-Bold'), or
+    None, so that italic always comes from the family of the text around it."""
+    face = name[:-5] + '-BoldItalic' if name.endswith('-Bold') else name + '-Italic'
+    return face if face in pdfmetrics.fonts else None
 _TRANSFORM = re.compile(r'(matrix|translate|scale|rotate|skewX|skewY)\s*\(([^)]*)\)')
 _NAMED = {'none': None, 'black': (0, 0, 0), 'white': (1, 1, 1), 'red': (1, 0, 0), 'green': (0, .5, 0),
           'blue': (0, 0, 1), 'yellow': (1, 1, 0), 'cyan': (0, 1, 1), 'magenta': (1, 0, 1),
@@ -370,9 +379,12 @@ class _Renderer:
         return (clip or []) + [(box, inner)]
 
     def _face(self, style):
-        """(font, size) of a style."""
+        """(font, size) of a style, its family's italic face where it asks for italic and the family has one."""
         bold = str(style.get('font-weight', '')).strip() in ('bold', '700', '800', '900')
-        return self.font[1] if bold else self.font[0], _num(style.get('font-size'), 12.0)
+        name = self.font[1] if bold else self.font[0]
+        if str(style.get('font-style', '')).strip() in ('italic', 'oblique'):
+            name = italic_of(name) or name
+        return name, _num(style.get('font-size'), 12.0)
 
     def _text(self, el, style, ctm, clip, depth):
         # Runs of text in document order, each with its style and the position attributes met since the one before; a
@@ -411,9 +423,10 @@ class _Renderer:
                 shift = sum(map(width, runs[i:end])) * {'middle': 0.5, 'end': 1.0}.get(anchor, 0.0)
             self.c.saveState()
             place_at = (1, 0, 0, -1, x - shift, y)
-            # The bundled faces have no italic: lean the upright one, as render.py does for a furanose f
-            if str(st.get('font-style', '')).strip() in ('italic', 'oblique'):
-                place_at = _mul((1, 0, 0.3, 1, 0, 0), place_at)
+            # Italic in a family without an italic face leans its upright face by Century Gothic Italic's angle
+            if str(st.get('font-style', '')).strip() in ('italic', 'oblique') and not (
+                    name in pdfmetrics.fonts and pdfmetrics.fonts[name].ttf.mac_style & 2):
+                place_at = _mul((1, 0, ITALIC, 1, 0, 0), place_at)
             self.c.state['ctm'] = _mul(place_at, ctm)
             self.c.state['clip'] = clip
             fill = _color(st.get('fill', 'black')) or (0, 0, 0)
