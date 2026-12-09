@@ -15,7 +15,8 @@ def _utf16(code):
     return (0xD800 + (code >> 10), 0xDC00 + (code & 0x3FF))
 
 
-def _fmt(v):
+def fmt(v):
+    """A number as PDF, PostScript, and SVG write it: an integer bare, else to four decimals without trailing zeros."""
     if v == int(v):
         return str(int(v))
     return ('%.4f' % v).rstrip('0').rstrip('.')
@@ -44,7 +45,7 @@ def norm_stops(stops):
 
 def _stop_function(out, stops, channels):
     """PDF function interpolating the given color channels of `stops` across [0, 1]."""
-    vals = ['%s' % ' '.join(_fmt(c[i]) for i in channels) for _, c in stops]
+    vals = ['%s' % ' '.join(fmt(c[i]) for i in channels) for _, c in stops]
     if len(stops) < 2:
         return out.add(('<< /FunctionType 2 /Domain [0 1] /C0 [%s] /C1 [%s] /N 1 >>' % (vals[0], vals[0])).encode())
     fns = [out.add(('<< /FunctionType 2 /Domain [0 1] /C0 [%s] /C1 [%s] /N 1 >>' % (vals[i], vals[i + 1])).encode())
@@ -54,7 +55,7 @@ def _stop_function(out, stops, channels):
         prev = max(o, prev + 1e-6)  # /Bounds must be strictly increasing
         bounds.append(prev)
     return out.add(('<< /FunctionType 3 /Domain [0 1] /Functions [%s] /Bounds [%s] /Encode [%s] >>'
-                    % (' '.join('%d 0 R' % f for f in fns), ' '.join(_fmt(b) for b in bounds),
+                    % (' '.join('%d 0 R' % f for f in fns), ' '.join(fmt(b) for b in bounds),
                        ' '.join(['0 1'] * len(fns)))).encode())
 
 
@@ -67,7 +68,7 @@ def _kerned_run(ttf, text):
         k = ttf.kern(g, gids[i + 1]) if i + 1 < len(gids) else 0
         if k:
             parts.append('<%s>' % ''.join(chunk))
-            parts.append(_fmt(-k * 1000.0 / ttf.units_per_em))
+            parts.append(fmt(-k * 1000.0 / ttf.units_per_em))
             chunk = []
     if chunk:
         parts.append('<%s>' % ''.join(chunk))
@@ -185,6 +186,53 @@ class TTFont:
 
 
 pdfmetrics = _Registry()
+# Century Gothic's file names across platforms (the font search ignores case): regular, bold, italic, and bold italic
+CENTURY_GOTHIC = [('GOTHIC.TTF', 'GOTHICB.TTF', 'GOTHICI.TTF', 'GOTHICBI.TTF'),
+                  ('Century Gothic.ttf', 'Century Gothic Bold.ttf', 'Century Gothic Italic.ttf',
+                   'Century Gothic Bold Italic.ttf'),
+                  ('CenturyGothic.ttf', 'CenturyGothic-Bold.ttf', 'CenturyGothic-Italic.ttf',
+                   'CenturyGothic-BoldItalic.ttf'),
+                  ('CenturyGothic-Regular.ttf', 'CenturyGothic-Bold.ttf', 'CenturyGothic-Italic.ttf',
+                   'CenturyGothic-BoldItalic.ttf'),
+                  ('century_gothic.ttf', 'century_gothic_bold.ttf', 'century_gothic_italic.ttf',
+                   'century_gothic_bold_italic.ttf'),
+                  ('CenturyGothic.ttf', 'CenturyGothicBold.ttf', 'CenturyGothicItalic.ttf',
+                   'CenturyGothicBoldItalic.ttf')]
+
+
+def register_bundled_fonts():
+    """The house family's name, registered once with its bold and its italics: Century Gothic wherever it is installed,
+    else the bundled Pyranova, which has Century Gothic's metrics. GlycoDraw and viscose both call it, so that every
+    text of a session is set in one family, whichever comes first, and italic comes only from that family (italic_of);
+    a Century Gothic installed without its italics leans its upright faces instead."""
+    for name in ('CenturyGothic', 'Pyranova'):
+        if name + '-Bold' in pdfmetrics.fonts:
+            return name
+    for regular, bold, italic, bold_italic in CENTURY_GOTHIC:
+        try:
+            faces = TTFont('CenturyGothic', regular), TTFont('CenturyGothic-Bold', bold)
+        except (OSError, LookupError, ValueError, struct.error):
+            # This Century Gothic filename is absent or unreadable; try the next
+            continue
+        try:
+            faces += TTFont('CenturyGothic-Italic', italic), TTFont('CenturyGothic-BoldItalic', bold_italic)
+        except (OSError, LookupError, ValueError, struct.error):
+            pass
+        for face in faces:
+            pdfmetrics.registerFont(face)
+        return 'CenturyGothic'
+    root = os.path.join(os.path.dirname(__file__), 'fonts')
+    for name, file in (('Pyranova', 'Regular'), ('Pyranova-Bold', 'Bold'), ('Pyranova-Italic', 'Italic'),
+                       ('Pyranova-BoldItalic', 'BoldItalic')):
+        pdfmetrics.registerFont(TTFont(name, os.path.join(root, 'Pyranova-%s.ttf' % file)))
+    return 'Pyranova'
+
+
+def italic_of(name):
+    """The italic face registered beside a regular or bold face ('X-Italic' for 'X', 'X-BoldItalic' for 'X-Bold'), or
+    None, so that italic always comes from the family of the text around it."""
+    face = name[:-5] + '-BoldItalic' if name.endswith('-Bold') else name + '-Italic'
+    return face if face in pdfmetrics.fonts else None
 
 
 class Path:
@@ -495,8 +543,8 @@ class Canvas:
                 if merged:
                     break
         s = dpi / 72.0
-        paint = lambda rgb: ('%s %s %s setrgbcolor' % tuple(_fmt(v) for v in rgb) if self.cmyk is None else
-                             '%s %s %s %s setcmykcolor' % tuple(_fmt(round(float(v), 4))
+        paint = lambda rgb: ('%s %s %s setrgbcolor' % tuple(fmt(v) for v in rgb) if self.cmyk is None else
+                             '%s %s %s %s setcmykcolor' % tuple(fmt(round(float(v), 4))
                                                                 for v in self.cmyk(np.array([rgb], float))[0]))
         def image(px, w, h, n):
             # Rows from the top, deflated and in ASCII85, as PostScript's filters read them from the file itself, kept
@@ -534,7 +582,7 @@ class Canvas:
             h, w = px.shape[:2]
             body, n = colors(np.ascontiguousarray(px[:, :, :3]).tobytes())
             pictures.setdefault(last, []).extend([
-                'gsave %s %s translate %s %s scale' % (_fmt(x0), _fmt(y0), _fmt(x1 - x0), _fmt(y1 - y0)),
+                'gsave %s %s translate %s %s scale' % (fmt(x0), fmt(y0), fmt(x1 - x0), fmt(y1 - y0)),
                 image(body, w, h, n), 'grestore'])
         # Fonts of the text drawn as vector, each a Type 42 font over the subset of its glyphs, in encodings of 255
         # glyphs each, as a PostScript font shows one byte per glyph
@@ -578,7 +626,7 @@ class Canvas:
                     '/Encoding 256 array 0 1 255 {1 index exch /.notdef put} for\n%s\nreadonly def\n'
                     '/CharStrings %d dict dup begin /.notdef 0 def\n%s\nend readonly def\n/sfnts VCS%d def\n'
                     'FontName currentdict end definefont pop\n%%%%EndResource' % (
-                        label, label, ' '.join(_fmt(v / unit) for v in ttf.bbox),
+                        label, label, ' '.join(fmt(v / unit) for v in ttf.bbox),
                         '\n'.join('dup %d /g%d put' % (code, g) for code, g in enumerate(chunk, 1)), len(chunk) + 1,
                         '\n'.join('/g%d %d def' % (g, g) for g in chunk), k))
         # The page, op by op, each in its own graphics state, with its clips from the page's own user space
@@ -590,9 +638,9 @@ class Canvas:
                 out = ['gsave']
                 for (bx, by, bw, bh), cm in op.get('clip') or ():
                     out.append('VCM setmatrix [%s] concat %s %s %s %s rectclip' % (
-                        ' '.join(_fmt(v) for v in cm), _fmt(bx), _fmt(by), _fmt(bw), _fmt(bh)))
+                        ' '.join(fmt(v) for v in cm), fmt(bx), fmt(by), fmt(bw), fmt(bh)))
                 out.append('VCM setmatrix' + ('' if tuple(op['ctm']) == (1, 0, 0, 1, 0, 0) else
-                                              ' [%s] concat' % ' '.join(_fmt(v) for v in op['ctm'])))
+                                              ' [%s] concat' % ' '.join(fmt(v) for v in op['ctm'])))
                 if op['kind'] == 'image':
                     px, n = colors(op['rgb'])
                     out.append(image(px, op['w'], op['h'], n))
@@ -604,7 +652,7 @@ class Canvas:
                         ttf.kern(g, gids[j + 1]) * size / ttf.units_per_em if j + 1 < len(gids) else 0.0)
                         for j, g in enumerate(gids)]
                     out.append(paint(op['fill_rgb']))
-                    out.append('%s %s moveto' % (_fmt(op['x']), _fmt(op['y'])))
+                    out.append('%s %s moveto' % (fmt(op['x']), fmt(op['y'])))
                     # Runs of glyphs of one encoding, each shown from where the last ended
                     runs = []
                     for j, g in enumerate(gids):
@@ -615,13 +663,13 @@ class Canvas:
                             runs.append((label, [j]))
                     for label, idx in runs:
                         out.append('/%s %s selectfont <%s> [%s] xshow' % (
-                            label, _fmt(size), ''.join('%02X' % codes[op['font'], gids[j]][1] for j in idx),
-                            ' '.join(_fmt(round(steps[j], 4)) for j in idx)))
+                            label, fmt(size), ''.join('%02X' % codes[op['font'], gids[j]][1] for j in idx),
+                            ' '.join(fmt(round(steps[j], 4)) for j in idx)))
                 else:
                     eo = 'eo' if op.get('even_odd') else ''
                     lines, line = [], ''
                     for seg in op['path']:
-                        word = verbs[seg[0]] % tuple(_fmt(v) for v in seg[1:])
+                        word = verbs[seg[0]] % tuple(fmt(v) for v in seg[1:])
                         if line and len(line) + len(word) > 199:
                             lines.append(line)
                             line = ''
@@ -633,7 +681,7 @@ class Canvas:
                         # The shading painted through the shape as a clip, as in the PDF, its function inline
                         kind, geo, stops = grad
                         stops, space, channels = self._shade(stops)
-                        vals = ['[%s]' % ' '.join(_fmt(round(c[j], 4)) for j in channels) for _, c in stops]
+                        vals = ['[%s]' % ' '.join(fmt(round(c[j], 4)) for j in channels) for _, c in stops]
                         piece = '<< /FunctionType 2 /Domain [0 1] /C0 %s /C1 %s /N 1 >>'
                         pieces = [piece % (vals[j], vals[j + 1]) for j in range(len(stops) - 1)] or [
                             piece % (vals[0], vals[0])]
@@ -643,10 +691,10 @@ class Canvas:
                             bounds.append(prev)
                         function = pieces[0] if len(pieces) == 1 else (
                             '<< /FunctionType 3 /Domain [0 1] /Functions [%s] /Bounds [%s] /Encode [%s] >>' % (
-                                ' '.join(pieces), ' '.join(map(_fmt, bounds)), ' '.join(['0 1'] * len(pieces))))
-                        coords = ('%s %s 0 %s %s %s' % (_fmt(geo[0]), _fmt(geo[1]), _fmt(geo[0]), _fmt(geo[1]),
-                                                         _fmt(geo[2])) if kind == 'radial' else
-                                  ' '.join(_fmt(v) for v in geo))
+                                ' '.join(pieces), ' '.join(map(fmt, bounds)), ' '.join(['0 1'] * len(pieces))))
+                        coords = ('%s %s 0 %s %s %s' % (fmt(geo[0]), fmt(geo[1]), fmt(geo[0]), fmt(geo[1]),
+                                                         fmt(geo[2])) if kind == 'radial' else
+                                  ' '.join(fmt(v) for v in geo))
                         draw.append('gsave newpath\n%s\n%sclip newpath << /ShadingType %d /ColorSpace /Device%s '
                                     '/Coords [%s] /Function %s /Extend [true true] >> shfill grestore' % (
                                         shape, eo, 3 if kind == 'radial' else 2, space, coords, function))
@@ -657,9 +705,9 @@ class Canvas:
                     if op['stroke']:
                         draw.append(paint(op['stroke_rgb']))
                         draw.append('%s setlinewidth %d setlinecap %d setlinejoin' % (
-                            _fmt(op['line_width']), op['cap'], op['join']))
-                        draw.append('[%s] %s setdash' % (' '.join(_fmt(v) for v in op['dash'][0]),
-                                                         _fmt(op['dash'][1])) if op['dash'] else '[] 0 setdash')
+                            fmt(op['line_width']), op['cap'], op['join']))
+                        draw.append('[%s] %s setdash' % (' '.join(fmt(v) for v in op['dash'][0]),
+                                                         fmt(op['dash'][1])) if op['dash'] else '[] 0 setdash')
                         draw.append('stroke')
                     if op['kind'] == 'markers':
                         # A marker drawn once as a procedure, as the PDF stores it once as a form, and called at each
@@ -668,7 +716,7 @@ class Canvas:
                         if text not in procedures:
                             procedures[text] = 'VK%d' % len(procedures)
                             out.append('/%s {%s} bind def' % (procedures[text], text))
-                        calls = ['%s %s %s' % (_fmt(x), _fmt(y), procedures[text]) for x, y in zip(op['xs'], op['ys'])]
+                        calls = ['%s %s %s' % (fmt(x), fmt(y), procedures[text]) for x, y in zip(op['xs'], op['ys'])]
                         out.extend(' '.join(calls[j:j + 8]) for j in range(0, len(calls), 8))
                     else:
                         out += ['gsave', *draw, 'grestore']
@@ -691,7 +739,7 @@ class Canvas:
         w, h = self.width, self.height
         name = title.replace('\\', '\\\\').replace('(', '\\(').replace(')', '\\)')
         head = ['%!PS-Adobe-3.0 EPSF-3.0', '%%%%BoundingBox: 0 0 %d %d' % (math.ceil(w - 1e-6), math.ceil(h - 1e-6)),
-                '%%%%HiResBoundingBox: 0 0 %s %s' % (_fmt(w), _fmt(h)), '%%%%Creator: %s' % creator,
+                '%%%%HiResBoundingBox: 0 0 %s %s' % (fmt(w), fmt(h)), '%%%%Creator: %s' % creator,
                 '%%%%Title: (%s)' % name, '%%LanguageLevel: 3', '%%Pages: 1']
         fonts = ['font ' + r.split('\n')[0].split()[-1] for r in resources if r.startswith('%%BeginResource')]
         head += ['%%%%DocumentSuppliedResources: %s' % '\n%%+ '.join(fonts)] if fonts else []
@@ -717,8 +765,8 @@ class Canvas:
     def _paint(self, rgb, operator):
         """A color operator: RGB as `rg` or `RG`, or through `cmyk` as `k` or `K`."""
         if self.cmyk is None:
-            return '%s %s %s %s' % (*(_fmt(v) for v in rgb), operator)
-        return '%s %s %s %s %s' % (*(_fmt(round(float(v), 4)) for v in self.cmyk(np.array([rgb], float))[0]),
+            return '%s %s %s %s' % (*(fmt(v) for v in rgb), operator)
+        return '%s %s %s %s %s' % (*(fmt(round(float(v), 4)) for v in self.cmyk(np.array([rgb], float))[0]),
                                    'k' if operator == 'rg' else 'K')
     def _content(self, alphas, shadings, images, forms):
         buf = []
@@ -726,13 +774,13 @@ class Canvas:
             buf.append('q')
             cur = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
             for box, ctm in op.get('clip') or ():
-                buf.append('%s %s %s %s %s %s cm' % tuple(_fmt(v) for v in _mul(ctm, _inv(cur))))
-                buf.append('%s %s %s %s re W n' % tuple(_fmt(v) for v in box))
+                buf.append('%s %s %s %s %s %s cm' % tuple(fmt(v) for v in _mul(ctm, _inv(cur))))
+                buf.append('%s %s %s %s re W n' % tuple(fmt(v) for v in box))
                 cur = ctm
-            buf.append('%s %s %s %s %s %s cm' % tuple(_fmt(v) for v in _mul(op['ctm'], _inv(cur))))
+            buf.append('%s %s %s %s %s %s cm' % tuple(fmt(v) for v in _mul(op['ctm'], _inv(cur))))
             if op['kind'] == 'path' or op['kind'] == 'markers':
                 grad = op.get('fill_grad')
-                path = [_PDF_OP[seg[0]] % tuple(_fmt(v) for v in seg[1:]) if len(seg) > 1 else _PDF_OP[seg[0]]
+                path = [_PDF_OP[seg[0]] % tuple(fmt(v) for v in seg[1:]) if len(seg) > 1 else _PDF_OP[seg[0]]
                         for seg in op['path']]
                 eo = '*' if op.get('even_odd') else ''
                 if op['kind'] == 'markers':
@@ -740,7 +788,7 @@ class Canvas:
                     paint = ('B' + eo) if (op['fill'] and op['stroke']) else ('f' + eo) if op['fill'] else 'S'
                     name = forms.setdefault((tuple(op['path']), paint, op['line_width'] if op['stroke'] else 0.0),
                                             'M%d' % len(forms))
-                    path = ['q 1 0 0 1 %s %s cm /%s Do Q' % (_fmt(x), _fmt(y), name)
+                    path = ['q 1 0 0 1 %s %s cm /%s Do Q' % (fmt(x), fmt(y), name)
                             for x, y in zip(op['xs'], op['ys'])]
                 if op['fill'] and grad:  # paint the shading through the shape used as a clip
                     idx = _grad_index(shadings, grad, self._path_bbox(op['path'], grad), op['fill_alpha'])
@@ -758,9 +806,9 @@ class Canvas:
                 if op['stroke']:
                     buf.append('/%s gs' % _alpha_name(alphas, op['stroke_alpha'], True))
                     buf.append(self._paint(op['stroke_rgb'], 'RG'))
-                    buf.append('%s w %d J %d j' % (_fmt(op['line_width']), op['cap'], op['join']))
+                    buf.append('%s w %d J %d j' % (fmt(op['line_width']), op['cap'], op['join']))
                     if op['dash']:
-                        buf.append('[%s] %s d' % (' '.join(_fmt(v) for v in op['dash'][0]), _fmt(op['dash'][1])))
+                        buf.append('[%s] %s d' % (' '.join(fmt(v) for v in op['dash'][0]), fmt(op['dash'][1])))
                 buf.extend(path)
                 if op['kind'] == 'path':
                     buf.append(('B' + eo) if (solid and op['stroke']) else ('f' + eo) if solid else 'S')
@@ -771,7 +819,7 @@ class Canvas:
                 buf.append('/%s gs' % _alpha_name(alphas, op['fill_alpha'], False))
                 buf.append(self._paint(op['fill_rgb'], 'rg'))
                 buf.append('BT /%s %s Tf %s Tc 1 0 0 1 %s %s Tm %s TJ ET'
-                           % (op['font'], _fmt(op['size']), _fmt(op['char_space']), _fmt(op['x']), _fmt(op['y']),
+                           % (op['font'], fmt(op['size']), fmt(op['char_space']), fmt(op['x']), fmt(op['y']),
                               _kerned_run(op['ttf'], op['text'])))
             buf.append('Q')
         return '\n'.join(buf)
@@ -788,21 +836,21 @@ class Canvas:
                 buf.append('q')
                 cur = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
                 for box, ctm in op.get('clip') or ():
-                    buf.append('%s %s %s %s %s %s cm' % tuple(_fmt(v) for v in _mul(ctm, _inv(cur))))
-                    buf.append('%s %s %s %s re W n' % tuple(_fmt(v) for v in box))
+                    buf.append('%s %s %s %s %s %s cm' % tuple(fmt(v) for v in _mul(ctm, _inv(cur))))
+                    buf.append('%s %s %s %s re W n' % tuple(fmt(v) for v in box))
                     cur = ctm
-                buf.append('%s %s %s %s %s %s cm' % tuple(_fmt(v) for v in _mul(op['ctm'], _inv(cur))))
+                buf.append('%s %s %s %s %s %s cm' % tuple(fmt(v) for v in _mul(op['ctm'], _inv(cur))))
                 buf.append('/%s gs /%s gs' % (_alpha_name(alphas, 1.0, False), _alpha_name(alphas, 1.0, True)))
                 buf.append('%s %s' % (self._paint(color, 'rg'), self._paint(color, 'RG')))
                 is_path = op['kind'] == 'path'
-                buf.append('%s w 1 J 1 j' % _fmt((op['line_width'] if is_path and op['stroke'] else 0.0) + 2 * grow))
+                buf.append('%s w 1 J 1 j' % fmt((op['line_width'] if is_path and op['stroke'] else 0.0) + 2 * grow))
                 if is_path:
-                    buf.extend(_PDF_OP[seg[0]] % tuple(_fmt(v) for v in seg[1:]) if len(seg) > 1 else _PDF_OP[seg[0]]
+                    buf.extend(_PDF_OP[seg[0]] % tuple(fmt(v) for v in seg[1:]) if len(seg) > 1 else _PDF_OP[seg[0]]
                                for seg in op['path'])
                     buf.append(('B*' if op.get('even_odd') else 'B') if op['fill'] else 'S')
                 else:
                     buf.append('BT /%s %s Tf %s Tc 2 Tr 1 0 0 1 %s %s Tm %s TJ ET'
-                               % (op['font'], _fmt(op['size']), _fmt(op['char_space']), _fmt(op['x']), _fmt(op['y']),
+                               % (op['font'], fmt(op['size']), fmt(op['char_space']), fmt(op['x']), fmt(op['y']),
                                   _kerned_run(op['ttf'], op['text'])))
                 buf.append('Q')
         return '\n'.join(buf)
@@ -839,9 +887,9 @@ class Canvas:
         kind, geo, stops = grad
         if kind == 'radial':
             cx, cy, r = geo
-            stype, coords = 3, '[%s %s 0 %s %s %s]' % (_fmt(cx), _fmt(cy), _fmt(cx), _fmt(cy), _fmt(r))
+            stype, coords = 3, '[%s %s 0 %s %s %s]' % (fmt(cx), fmt(cy), fmt(cx), fmt(cy), fmt(r))
         else:
-            stype, coords = 2, '[%s %s %s %s]' % tuple(_fmt(v) for v in geo)
+            stype, coords = 2, '[%s %s %s %s]' % tuple(fmt(v) for v in geo)
         colors, space, channels = self._shade(stops)
         sh = out.add(('<< /ShadingType %d /ColorSpace /Device%s /Coords %s /Function %d 0 R /Extend [true true] >>'
                       % (stype, space, coords, _stop_function(out, colors, channels))).encode())
@@ -853,7 +901,7 @@ class Canvas:
         form = out.add(('<< /Type /XObject /Subtype /Form /BBox [%s %s %s %s] '
                         '/Group << /Type /Group /S /Transparency /CS /DeviceGray >> '
                         '/Resources << /Shading << /S0 %d 0 R >> >> /Length %d >>\nstream\n'
-                        % (_fmt(bbox[0]), _fmt(bbox[1]), _fmt(bbox[2]), _fmt(bbox[3]), alpha_sh, len(body))).encode()
+                        % (fmt(bbox[0]), fmt(bbox[1]), fmt(bbox[2]), fmt(bbox[3]), alpha_sh, len(body))).encode()
                        + body + b'\nendstream')
         return sh, '<< /Type /ExtGState /SMask << /S /Luminosity /G %d 0 R /BC [0] >> /ca 1 /CA 1 >>' % form
     def _font_objects(self, out, name, font):
@@ -870,7 +918,7 @@ class Canvas:
         flags = 4 | (1 if ttf.mac_style & 2 else 0) << 6
         desc = out.add(('<< /Type /FontDescriptor /FontName /%s /Flags %d /FontBBox [%d %d %d %d] '
                         '/ItalicAngle %s /Ascent %d /Descent %d /CapHeight %d /StemV 80 /FontFile2 %d 0 R >>'
-                        % (base, flags, *[int(v * scale) for v in ttf.bbox], _fmt(ttf.italic_angle),
+                        % (base, flags, *[int(v * scale) for v in ttf.bbox], fmt(ttf.italic_angle),
                            int(ttf.ascent * scale), int(ttf.descent * scale), int(ttf.cap_height * scale),
                            file_ref)).encode())
         widths = '[%s]' % ' '.join('%d [%d]' % (g, int(round(ttf.width(g)))) for g in kept)
@@ -918,9 +966,9 @@ class Canvas:
             # Past the path's own points by as far as a miter at the default limit can reach
             xs = [seg[i] for seg in path for i in range(1, len(seg), 2)]
             ys = [seg[i] for seg in path for i in range(2, len(seg), 2)]
-            bbox = ' '.join(_fmt(v) for v in (min(xs) - 5 * width, min(ys) - 5 * width, max(xs) + 5 * width,
+            bbox = ' '.join(fmt(v) for v in (min(xs) - 5 * width, min(ys) - 5 * width, max(xs) + 5 * width,
                                               max(ys) + 5 * width))
-            draw = [_PDF_OP[seg[0]] % tuple(_fmt(v) for v in seg[1:]) if len(seg) > 1 else _PDF_OP[seg[0]]
+            draw = [_PDF_OP[seg[0]] % tuple(fmt(v) for v in seg[1:]) if len(seg) > 1 else _PDF_OP[seg[0]]
                     for seg in path]
             packed = zlib.compress('\n'.join(draw + [paint]).encode('latin-1'), 9)
             xobj += '/%s %d 0 R ' % (name, out.add(('<< /Type /XObject /Subtype /Form /BBox [%s] /Filter /FlateDecode '
@@ -928,7 +976,7 @@ class Canvas:
                                                    + packed + b'\nendstream'))
         if shadow:
             xobj += '/Shadow %d 0 R' % self._shadow_object(out, shadow, sticker)
-            body = 'q %s 0 0 %s 0 0 cm /Shadow Do Q\n' % (_fmt(self.width), _fmt(self.height)) + body
+            body = 'q %s 0 0 %s 0 0 cm /Shadow Do Q\n' % (fmt(self.width), fmt(self.height)) + body
         if self.alt:
             # The whole page is the one marked figure that the structure tree's /Alt describes
             body = '/Figure << /MCID 0 >> BDC\n' + body + '\nEMC'
@@ -936,7 +984,7 @@ class Canvas:
         content = zlib.compress(body.encode('latin-1'), 9 if len(body) < 1 << 20 else 6)
         stream = out.add(b'<< /Length %d /Filter /FlateDecode >>\nstream\n' % len(content) + content + b'\nendstream')
         fonts = ' '.join('/%s %d 0 R' % (n, self._font_objects(out, n, f)) for n, f in self.used.items())
-        gs = [('/%s << /Type /ExtGState /%s %s >>' % (n, 'CA' if k[1] else 'ca', _fmt(k[0]))) for k, n in
+        gs = [('/%s << /Type /ExtGState /%s %s >>' % (n, 'CA' if k[1] else 'ca', fmt(k[0]))) for k, n in
               alphas.items()]
         sh = []
         for (grad, bbox, alpha), idx in shadings.items():
@@ -953,9 +1001,9 @@ class Canvas:
         group = (' /Group << /Type /Group /S /Transparency /CS /Device%s >>' % ('RGB' if self.cmyk is None else 'CMYK')
                  if clear else '')
         # PDF/X has the trimmed page say where it ends
-        trim = ' /TrimBox [0 0 %s %s]' % (_fmt(self.width), _fmt(self.height)) if self.pdfx else ''
+        trim = ' /TrimBox [0 0 %s %s]' % (fmt(self.width), fmt(self.height)) if self.pdfx else ''
         page = out.add(('<< /Type /Page /Parent %d 0 R /MediaBox [0 0 %s %s]%s /Resources %s /Contents %d 0 R%s%s >>'
-                        % (pages_ref, _fmt(self.width), _fmt(self.height), trim, res, stream, group,
+                        % (pages_ref, fmt(self.width), fmt(self.height), trim, res, stream, group,
                            ' /StructParents 0' if self.alt else '')).encode())
         out.set(pages_ref, ('<< /Type /Pages /Kids [%d 0 R] /Count 1 >>' % page).encode())
         # Non-ASCII text strings go out as UTF-16BE with a BOM, so α, β, and → survive instead of becoming '?'
@@ -967,8 +1015,8 @@ class Canvas:
         if self.alt:
             tree, doc = out.reserve(), out.reserve()
             figure = out.add(b'<< /Type /StructElem /S /Figure /P %d 0 R /Pg %d 0 R /K 0 /Alt %s /A << /O /Layout '
-                             b'/BBox [0 0 %s %s] >> >>' % (doc, page, string(self.alt), _fmt(self.width).encode(),
-                                                          _fmt(self.height).encode()))
+                             b'/BBox [0 0 %s %s] >> >>' % (doc, page, string(self.alt), fmt(self.width).encode(),
+                                                          fmt(self.height).encode()))
             out.set(doc, b'<< /Type /StructElem /S /Document /P %d 0 R /K [%d 0 R] >>' % (tree, figure))
             out.set(tree, b'<< /Type /StructTreeRoot /K %d 0 R /ParentTree << /Nums [0 [%d 0 R]] >> '
                           b'/ParentTreeNextKey 1 >>' % (doc, figure))

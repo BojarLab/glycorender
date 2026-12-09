@@ -3,11 +3,10 @@ warnings.filterwarnings("ignore", category=DeprecationWarning, module="importlib
 import re
 import html
 import math
-import struct
 from pathlib import Path
 import glycorender.pdfwrite as canvas
 import glycorender.svgin as svgin
-from glycorender.pdfwrite import pdfmetrics, TTFont
+from glycorender.pdfwrite import pdfmetrics, register_bundled_fonts
 mm = 72.0 / 25.4
 _SVG = '{http://www.w3.org/2000/svg}'
 from io import BytesIO
@@ -808,46 +807,7 @@ def process_text_elements(c, root, all_paths, font_to_use, elem_ctm = None):
         c.restoreState()
 
 
-def register_bundled_fonts():
-    """Register Century Gothic where it is installed, else the bundled Pyranova, which has Century Gothic's metrics, each
-    with its own italics where they are there (`svgin.italic_of`), so that italic never brings another family in."""
-    # Common Century Gothic filenames across platforms: regular, bold, italic, and bold italic
-    century_gothic_variations = [
-        # Windows standard names
-        ('GOTHIC.TTF', 'GOTHICB.TTF', 'GOTHICI.TTF', 'GOTHICBI.TTF'),
-        # macOS/Linux possible names
-        ('Century Gothic.ttf', 'Century Gothic Bold.ttf', 'Century Gothic Italic.ttf', 'Century Gothic Bold Italic.ttf'),
-        ('CenturyGothic.ttf', 'CenturyGothic-Bold.ttf', 'CenturyGothic-Italic.ttf', 'CenturyGothic-BoldItalic.ttf'),
-        ('CenturyGothic-Regular.ttf', 'CenturyGothic-Bold.ttf', 'CenturyGothic-Italic.ttf',
-         'CenturyGothic-BoldItalic.ttf'),
-        # Other variations
-        ('century_gothic.ttf', 'century_gothic_bold.ttf', 'century_gothic_italic.ttf', 'century_gothic_bold_italic.ttf'),
-        ('CenturyGothic.ttf', 'CenturyGothicBold.ttf', 'CenturyGothicItalic.ttf', 'CenturyGothicBoldItalic.ttf')
-    ]
-    # Try to register Century Gothic with various filenames (the font search ignores case)
-    for regular_name, bold_name, italic_name, bold_italic_name in century_gothic_variations:
-        try:
-            pdfmetrics.registerFont(TTFont('CenturyGothic', regular_name))
-            pdfmetrics.registerFont(TTFont('CenturyGothic-Bold', bold_name))
-        except (OSError, LookupError, ValueError, struct.error):
-            continue  # this Century Gothic filename is absent or unreadable; try the next
-        # Its italics where installed beside it; without them, italic leans the upright face (svgin.ITALIC)
-        try:
-            italic, bold_italic = TTFont('CenturyGothic-Italic', italic_name), TTFont('CenturyGothic-BoldItalic',
-                                                                                      bold_italic_name)
-            pdfmetrics.registerFont(italic)
-            pdfmetrics.registerFont(bold_italic)
-        except (OSError, LookupError, ValueError, struct.error):
-            pass
-        return 'CenturyGothic'
-    this_dir = Path(__file__).parent / 'fonts'
-    for name, file in (('Pyranova', 'Regular'), ('Pyranova-Bold', 'Bold'), ('Pyranova-Italic', 'Italic'),
-                       ('Pyranova-BoldItalic', 'BoldItalic')):
-        pdfmetrics.registerFont(TTFont(name, str(this_dir / f'Pyranova-{file}.ttf')))
-    return 'Pyranova'
-
-
-# Register bundled font
+# The house family: Century Gothic where installed, else the bundled Pyranova
 font_to_use = register_bundled_fonts()
 
 

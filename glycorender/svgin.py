@@ -7,20 +7,13 @@ nested transforms; it is deliberately not a complete SVG implementation.
 import base64, math, re
 import xml.etree.ElementTree as ET
 from . import pdfwrite as canvas
-from .pdfwrite import pdfmetrics
+from .pdfwrite import pdfmetrics, italic_of
 
 _ENTITY_DECL = re.compile(r'<!ENTITY', re.I)
 _NUM = re.compile(r'[-+]?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?')
 _CMD = re.compile(r'([MmLlHhVvCcSsQqTtAaZz])')
 # Century Gothic Italic's angle, at which the upright face leans where a family has no italic face registered
 ITALIC = math.tan(math.radians(7.6))
-
-
-def italic_of(name):
-    """The italic face registered beside a regular or bold face ('X-Italic' for 'X', 'X-BoldItalic' for 'X-Bold'), or
-    None, so that italic always comes from the family of the text around it."""
-    face = name[:-5] + '-BoldItalic' if name.endswith('-Bold') else name + '-Italic'
-    return face if face in pdfmetrics.fonts else None
 _TRANSFORM = re.compile(r'(matrix|translate|scale|rotate|skewX|skewY)\s*\(([^)]*)\)')
 _NAMED = {'none': None, 'black': (0, 0, 0), 'white': (1, 1, 1), 'red': (1, 0, 0), 'green': (0, .5, 0),
           'blue': (0, 0, 1), 'yellow': (1, 1, 0), 'cyan': (0, 1, 1), 'magenta': (1, 0, 1),

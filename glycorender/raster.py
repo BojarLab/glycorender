@@ -1026,7 +1026,7 @@ def encode_tiff(arr, dpi = None, compression = 'lzw', cmyk = False, icc = None, 
                      struct.pack('<H', len(entries)), *entries, b'\x00' * 4] + spill)
 
 
-def _box_blur(a, radius, f = 1):
+def box_blur(a, radius, f = 1):
     """Three box passes approximate a Gaussian closely enough for a shadow; on a grid `f` times coarser, three odd
     widths that come closest to the variance of the full-resolution passes stand in for them."""
     if radius < 1: return a
@@ -1098,7 +1098,7 @@ def _shadow(ops, w, h, flip, sc, shadow, sticker, cut = None):
         grow = ((sticker['width'] + sticker['edge']) * sc / f) if sticker else 0.0
         base = _ink_mask(ops, -(-w // f), -(-h // f), _mul(flip, (1.0 / f, 0.0, 0.0, 1.0 / f, 0.0, 0.0)), 0.0, 0.0,
                          grow, not sticker)
-    return _resample(_box_blur(base, radius, f), f, w, h, shadow['dx'] * sc, shadow['dy'] * sc)
+    return _resample(box_blur(base, radius, f), f, w, h, shadow['dx'] * sc, shadow['dy'] * sc)
 
 
 def _ink_mask(ops, w, h, flip, dx = 0.0, dy = 0.0, grow = 0.0, symbols_only = True):

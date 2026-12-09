@@ -3,7 +3,7 @@ import re
 import zlib
 from collections import Counter
 from xml.sax.saxutils import escape
-from .pdfwrite import _fmt, _inv, _mul
+from .pdfwrite import fmt, _inv, _mul
 
 # Stands for what the ids of a document start with until its text is known: they must differ between documents pasted
 # into one figure, and a checksum of the text does that and gives one drawing the same bytes each time
@@ -41,7 +41,7 @@ def _shape(d, op, undo):
     ctm = tuple(round(v, 9) for v in _mul(op['ctm'], undo))
     if ctm == (1.0, 0.0, 0.0, 1.0, 0.0, 0.0):
         return 'd="%s"' % d
-    return 'd="%s" transform="matrix(%s)"' % (d, ' '.join(_fmt(v) for v in ctm))
+    return 'd="%s" transform="matrix(%s)"' % (d, ' '.join(fmt(v) for v in ctm))
 
 
 def _element(d, op, fill, stroke, undo, grads = None, prefix = ''):
@@ -49,19 +49,19 @@ def _element(d, op, fill, stroke, undo, grads = None, prefix = ''):
     if fill:
         attrs.append('fill="%s"' % (_gradient(op, grads, prefix) if op.get('fill_grad') and grads is not None
                                     else _hex(op['fill_rgb'])))
-        if op['fill_alpha'] < 1: attrs.append('fill-opacity="%s"' % _fmt(op['fill_alpha']))
+        if op['fill_alpha'] < 1: attrs.append('fill-opacity="%s"' % fmt(op['fill_alpha']))
         if op.get('even_odd'): attrs.append('fill-rule="evenodd"')
     else:
         attrs.append('fill="none"')
     if stroke:
         attrs.append('stroke="%s"' % _hex(op['stroke_rgb']))
-        attrs.append('stroke-width="%s"' % _fmt(op['line_width']))
-        if op['stroke_alpha'] < 1: attrs.append('stroke-opacity="%s"' % _fmt(op['stroke_alpha']))
+        attrs.append('stroke-width="%s"' % fmt(op['line_width']))
+        if op['stroke_alpha'] < 1: attrs.append('stroke-opacity="%s"' % fmt(op['stroke_alpha']))
         if op['cap']: attrs.append('stroke-linecap="%s"' % _CAP[op['cap']])
         if op['join']: attrs.append('stroke-linejoin="%s"' % _JOIN[op['join']])
         if op['dash'] and op['dash'][0]:
-            attrs.append('stroke-dasharray="%s"' % ','.join(_fmt(v) for v in op['dash'][0]))
-            if op['dash'][1]: attrs.append('stroke-dashoffset="%s"' % _fmt(op['dash'][1]))
+            attrs.append('stroke-dasharray="%s"' % ','.join(fmt(v) for v in op['dash'][0]))
+            if op['dash'][1]: attrs.append('stroke-dashoffset="%s"' % fmt(op['dash'][1]))
     return '<path ' + ' '.join(attrs) + ' />'
 
 
@@ -74,11 +74,11 @@ def _image(op, undo):
     if op.get('alpha') is not None:
         px = np.dstack([px, np.frombuffer(op['alpha'], np.uint8).reshape(op['h'], op['w'], 1)])
     data = base64.b64encode(encode_png(px)).decode()
-    opacity = ' opacity="%s"' % _fmt(op['fill_alpha']) if op['fill_alpha'] < 1 else ''
+    opacity = ' opacity="%s"' % fmt(op['fill_alpha']) if op['fill_alpha'] < 1 else ''
     # Pixelated like the rasterizer's nearest neighbor, so that a heatmap's cells stay cells in a browser
     return ('<image width="1" height="1" preserveAspectRatio="none"%s transform="matrix(%s) matrix(1 0 0 -1 0 1)" '
             'style="image-rendering:pixelated" href="data:image/png;base64,%s" />'
-            % (opacity, ' '.join(_fmt(v) for v in _mul(op['ctm'], undo)), data))
+            % (opacity, ' '.join(fmt(v) for v in _mul(op['ctm'], undo)), data))
 
 
 def _clipped(el, op, clips, prefix):
@@ -94,8 +94,8 @@ def _clipped(el, op, clips, prefix):
 def _filter(shadow, name):
     return ('<filter id="%s" x="-30%%" y="-30%%" width="160%%" height="160%%">'
             '<feDropShadow dx="%s" dy="%s" stdDeviation="%s" flood-color="%s" flood-opacity="%s" />'
-            '</filter>' % (name, _fmt(shadow['dx']), _fmt(shadow['dy']),
-                           _fmt(shadow['blur']), _hex(shadow['color']), _fmt(shadow['alpha'])))
+            '</filter>' % (name, fmt(shadow['dx']), fmt(shadow['dy']),
+                           fmt(shadow['blur']), _hex(shadow['color']), fmt(shadow['alpha'])))
 
 
 def emit(ops, width, height, shadow = None, sticker = None, title = '', desc = ''):
@@ -147,7 +147,7 @@ def emit(ops, width, height, shadow = None, sticker = None, title = '', desc = '
                 # Chromium's stroker punches holes into glyph quads tighter than the cut is wide, so cut along their chords
                 body.append('<path %s%s stroke-width="%s" />' % (
                     _shape(d if is_path else re.sub(r'Q\S+ \S+ ', 'L', d), op, undo),
-                    (' fill-rule="evenodd"' if op.get('even_odd') else '') if filled else ' fill="none"', _fmt(line)))
+                    (' fill-rule="evenodd"' if op.get('even_odd') else '') if filled else ' fill="none"', fmt(line)))
             body.append('</g>')
         if shadow: body.append('</g>')
     clips = {}
@@ -164,20 +164,20 @@ def emit(ops, width, height, shadow = None, sticker = None, title = '', desc = '
     defs, entries = '', []
     for (box, ctm), name in clips.items():
         entries.append('<clipPath id="%s"><rect x="%s" y="%s" width="%s" height="%s" transform="matrix(%s)" /></clipPath>'
-                       % ((name,) + tuple(_fmt(v) for v in box) + (' '.join(_fmt(v) for v in _mul(ctm, undo)),)))
+                       % ((name,) + tuple(fmt(v) for v in box) + (' '.join(fmt(v) for v in _mul(ctm, undo)),)))
     defs = ''.join(entries)
     if grads:
         for (kind, geo, stops), name in grads.items():
             inner = ''.join('<stop offset="%s" stop-color="%s" stop-opacity="%s" />'
-                            % (_fmt(o), _hex(c[:3]), _fmt(c[3])) for o, c in stops)
+                            % (fmt(o), _hex(c[:3]), fmt(c[3])) for o, c in stops)
             if kind == 'radial':
                 entries.append(
                     '<radialGradient id="%s" gradientUnits="userSpaceOnUse" cx="%s" cy="%s" r="%s">%s</radialGradient>'
-                    % ((name,) + tuple(_fmt(v) for v in geo) + (inner,)))
+                    % ((name,) + tuple(fmt(v) for v in geo) + (inner,)))
             else:
                 entries.append(
                     '<linearGradient id="%s" gradientUnits="userSpaceOnUse" x1="%s" y1="%s" x2="%s" y2="%s">%s</linearGradient>'
-                    % ((name,) + tuple(_fmt(v) for v in geo) + (inner,)))
+                    % ((name,) + tuple(fmt(v) for v in geo) + (inner,)))
         defs = ''.join(entries)
     if shadow:
         defs += _filter(shadow, prefix + 'shadow')
@@ -191,7 +191,7 @@ def emit(ops, width, height, shadow = None, sticker = None, title = '', desc = '
     doc = ('<?xml version="1.0" encoding="UTF-8"?>\n'
            '<svg xmlns="http://www.w3.org/2000/svg" width="%s" height="%s" viewBox="0 0 %s %s"%s%s>\n'
            '%s<g transform="matrix(%s)">\n%s\n</g>\n</svg>\n'
-           % (_fmt(width), _fmt(height), _fmt(width), _fmt(height), ' stroke-miterlimit="10"' if miter else '', label,
+           % (fmt(width), fmt(height), fmt(width), fmt(height), ' stroke-miterlimit="10"' if miter else '', label,
               defs,
-              ' '.join(_fmt(v) for v in _mul(common, (1.0, 0.0, 0.0, -1.0, 0.0, height))), '\n'.join(body)))
+              ' '.join(fmt(v) for v in _mul(common, (1.0, 0.0, 0.0, -1.0, 0.0, height))), '\n'.join(body)))
     return doc.replace(_PREFIX, 'grad%08x_' % zlib.crc32(doc.encode()))

@@ -96,6 +96,35 @@ def test_gpos_kerning_takes_the_first_subtable_and_adds_up_lookups():
     assert ttf._read_kerning(SimpleNamespace(data = gpos, tables = {'GPOS': (0, len(gpos))})) == {(1, 2): -50}
 
 
+def test_the_house_family_is_registered_once_for_every_caller_with_its_own_italics(monkeypatch):
+    # Century Gothic under a Mac's file names (the bundled faces stand in for its files), found by every caller alike
+    root = os.path.join(os.path.dirname(pdfwrite.__file__), 'fonts')
+    files = {'century gothic%s.ttf' % k: os.path.join(root, 'Pyranova-%s.ttf' % v)
+             for k, v in (('', 'Regular'), (' bold', 'Bold'), (' italic', 'Italic'), (' bold italic', 'BoldItalic'))}
+    found = lambda: files
+    found.cache_clear = lambda: None
+    monkeypatch.setattr(pdfwrite, '_installed_fonts', found)
+    monkeypatch.setattr(pdfmetrics, 'fonts', {})
+    assert pdfwrite.register_bundled_fonts() == 'CenturyGothic'
+    assert sorted(pdfmetrics.fonts) == ['CenturyGothic', 'CenturyGothic-Bold', 'CenturyGothic-BoldItalic',
+                                        'CenturyGothic-Italic']
+    italic = pdfwrite.italic_of('CenturyGothic-Bold')
+    assert italic == 'CenturyGothic-BoldItalic' == svgin.italic_of('CenturyGothic-Bold')
+    # Asked again, it keeps what it registered, whatever the font search finds by then
+    monkeypatch.setattr(pdfwrite, '_installed_fonts', lambda: {})
+    assert pdfwrite.register_bundled_fonts() == 'CenturyGothic' and len(pdfmetrics.fonts) == 4
+    # Installed without its italics, it has none, and italic leans its upright faces; with no Century Gothic at all,
+    # the bundled Pyranova comes in all four styles
+    monkeypatch.setattr(pdfmetrics, 'fonts', {})
+    upright = {k: v for k, v in files.items() if 'italic' not in k}
+    monkeypatch.setattr(pdfwrite, '_installed_fonts', lambda: upright)
+    assert pdfwrite.register_bundled_fonts() == 'CenturyGothic' and pdfwrite.italic_of('CenturyGothic') is None
+    monkeypatch.setattr(pdfmetrics, 'fonts', {})
+    monkeypatch.setattr(pdfwrite, '_installed_fonts', lambda: {})
+    assert pdfwrite.register_bundled_fonts() == 'Pyranova' and pdfwrite.italic_of('Pyranova') == 'Pyranova-Italic'
+    assert pdfmetrics.fonts['Pyranova-BoldItalic'].ttf.mac_style == 3
+
+
 def test_a_font_without_a_stated_cap_height_takes_the_top_of_h(tmp_path):
     path = os.path.join(os.path.dirname(ttf.__file__), 'fonts', 'Pyranova-Regular.ttf')
     font, data = ttf.TTF(path), bytearray(open(path, 'rb').read())
@@ -229,7 +258,7 @@ def test_box_blur_is_three_moving_averages_per_axis():
         for _ in range(3):
             for axis in (0, 1):
                 ref = np.apply_along_axis(lambda r: np.convolve(r, np.ones(k) / k, 'same'), axis, ref)
-        assert np.allclose(raster._box_blur(a, radius), ref, rtol = 0, atol = 1e-6)
+        assert np.allclose(raster.box_blur(a, radius), ref, rtol = 0, atol = 1e-6)
 
 
 def test_round_joins_fill_the_whole_stroke_outline():
@@ -1469,7 +1498,7 @@ def test_box_blur_takes_windows_wider_than_the_array():
             for axis in (0, 1):
                 p = np.pad(b, [(w // 2, w // 2) if i == axis else (0, 0) for i in range(2)])
                 b = sum(np.take(p, np.arange(j, j + b.shape[axis]), axis = axis) for j in range(w)) / w
-        assert np.allclose(raster._box_blur(small, radius), b, atol = 1e-5)
+        assert np.allclose(raster.box_blur(small, radius), b, atol = 1e-5)
 
 
 def _untiff(data):
