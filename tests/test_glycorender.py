@@ -99,6 +99,19 @@ def test_gpos_kerning_takes_the_first_subtable_and_adds_up_lookups():
     assert ttf._read_kerning(SimpleNamespace(data = gpos, tables = {'GPOS': (0, len(gpos))})) == {(1, 2): -50}
 
 
+def test_a_font_without_a_stated_cap_height_takes_the_top_of_h(tmp_path):
+    path = os.path.join(os.path.dirname(ttf.__file__), 'fonts', 'Comfortaa-Regular.ttf')
+    font, data = ttf.TTF(path), bytearray(open(path, 'rb').read())
+    # Cut the OS/2 table to version 1's 86 bytes, as Century Gothic's is, so that it states no cap height
+    record = 12 + 16 * next(i for i in range(struct.unpack('>H', data[4:6])[0])
+                            if data[12 + 16 * i:16 + 16 * i] == b'OS/2')
+    data[record + 12:record + 16] = struct.pack('>I', 86)
+    (tmp_path / 'old.ttf').write_bytes(bytes(data))
+    old = ttf.TTF(str(tmp_path / 'old.ttf'))
+    at = old.tables['glyf'][0] + old._loca()[old.gid('H')]
+    assert old.cap_height == struct.unpack('>h', old.data[at + 8:at + 10])[0] == font.cap_height < old.ascent
+
+
 def test_symbols_and_bond_are_drawn():
     img = _pixels(_canvas())
     assert img[:, :, 3].max() == 255

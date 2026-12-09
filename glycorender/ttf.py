@@ -29,15 +29,22 @@ class TTF:
         if 'post' in self.tables:
             p = self.tables['post'][0]
             self.italic_angle = struct.unpack('>i', d[p+4:p+8])[0] / 65536.0
-        self.cap_height = self.ascent
+        self.cap_height = 0
         if 'OS/2' in self.tables:
             o, ol = self.tables['OS/2']
             if ol >= 90:
-                self.cap_height = struct.unpack('>h', d[o+88:o+90])[0] or self.ascent
+                self.cap_height = struct.unpack('>h', d[o+88:o+90])[0]
         self.cmap = self._read_cmap()
         self._kern_cache = None
         self._loca_cache = None
         self._outline_cache = {}
+        # An OS/2 table before version 2 (Century Gothic's) states no cap height: take the top of H, as the ascent
+        # stands almost a third of an em higher
+        h = self.gid('H')
+        if not self.cap_height and h and 'glyf' in self.tables and self._loca()[h+1] > self._loca()[h]:
+            at = self.tables['glyf'][0] + self._loca()[h]
+            self.cap_height = struct.unpack('>h', d[at+8:at+10])[0]
+        self.cap_height = self.cap_height or self.ascent
     def _read_cmap(self):
         d, (off, _) = self.data, self.tables['cmap']
         n = struct.unpack('>H', d[off+2:off+4])[0]
