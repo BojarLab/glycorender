@@ -2,6 +2,7 @@
 import struct
 import zlib
 
+
 class TTF:
     def __init__(self, path):
         """Font class."""
@@ -38,6 +39,7 @@ class TTF:
         self.cmap = self._read_cmap()
         self._kern_cache = None
         self._gsub_cache = None
+        self._gpos_cache = None
         self._color_cache = None
         self._loca_cache = None
         self._outline_cache = {}
@@ -48,6 +50,7 @@ class TTF:
             at = self.tables['glyf'][0] + self._loca()[h]
             self.cap_height = struct.unpack('>h', d[at+8:at+10])[0]
         self.cap_height = self.cap_height or self.ascent
+
     def _read_cmap(self):
         d, (off, _) = self.data, self.tables['cmap']
         n = struct.unpack('>H', d[off+2:off+4])[0]
@@ -91,8 +94,10 @@ class TTF:
                 for ch in range(s, min(e, s + 0x10000) + 1):
                     table[ch] = gs + (ch - s)
         return table
+
     def gid(self, ch):
         return self.cmap.get(ord(ch), 0)
+
     def _loca(self):
         if self._loca_cache is None:
             d, n = self.data, self.num_glyphs
@@ -102,7 +107,8 @@ class TTF:
             else:
                 self._loca_cache = [2*v for v in struct.unpack('>%dH' % (n+1), d[l_off:l_off+2*(n+1)])]
         return self._loca_cache
-    def outline(self, gid, depth=0):
+
+    def outline(self, gid, depth = 0):
         """Glyph outline in font units as M/L/Q/Z commands (y up)."""
         if gid in self._outline_cache:
             return self._outline_cache[gid]
@@ -148,11 +154,13 @@ class TTF:
                         break
         self._outline_cache[gid] = cmds
         return cmds
+
     def width(self, gid):
         if not self.advances:
             return 0
         a = self.advances[gid] if gid < len(self.advances) else self.advances[-1]
         return a * 1000.0 / self.units_per_em
+
     def kern(self, left, right):
         """Horizontal kerning adjustment between two glyphs, in font units."""
         if self._kern_cache is None:
@@ -161,6 +169,7 @@ class TTF:
             except Exception:
                 self._kern_cache = {}  # malformed GPOS: set text unkerned rather than fail
         return self._kern_cache.get((left, right), 0)
+
     def shape(self, text):
         """Glyph ids of `text` as a shaper sets them: through the font's single, ligature, and chained-context
         substitutions under ccmp, rlig, liga, and calt, each lookup over the whole run in lookup order."""
@@ -173,17 +182,36 @@ class TTF:
             while i < len(gids):
                 i = _substitute(lookups, index, gids, i)
         return gids
+
+    def place(self, text):
+        """Glyphs of `text` as a shaper places them, [(glyph id, x offset, advance), ...] in font units: shape's glyphs,
+        moved and spaced by the single and chained-context positioning that kern, dist, and mark name, each lookup over
+        the whole run in lookup order. Pair kerning stays with kern()."""
+        gids = self.shape(text)
+        if self._gpos_cache is None:
+            self._gpos_cache = _read_layout(self, 'GPOS', (b'kern', b'dist', b'mark')) if 'GPOS' in self.tables else ({}, [])
+        lookups, wanted = self._gpos_cache
+        last = len(self.advances) - 1
+        placed = [[0, self.advances[min(g, last)] if self.advances else 0] for g in gids]
+        for index in wanted:
+            i = 0
+            while i < len(gids):
+                i = _position(lookups, index, gids, placed, i)
+        return [(g, x, a) for g, (x, a) in zip(gids, placed)]
+
     def ligatures(self):
         """Each ligature's glyph id and the glyph ids it stands for."""
         self.shape('')
         return {lig: (first, *rest) for kind, table in self._gsub_cache[0].values() if kind == 4
                 for first, found in table.items() for rest, lig in found}
+
     def layers(self, gid):
         """A color glyph's layers, bottom first, from COLR (version 0) and CPAL's first palette: (glyph id, (r, g, b))
         each, the color None where the layer takes the text's color; empty for a glyph without color."""
         if self._color_cache is None:
             self._color_cache = _read_colors(self) if 'COLR' in self.tables and 'CPAL' in self.tables else {}
         return self._color_cache.get(gid, [])
+
     def string_width(self, text, size):
         gids = [self.gid(ch) for ch in text]
         total = sum(self.width(g) for g in gids)
@@ -418,6 +446,7 @@ def _contour_to_cmds(pts):
     cmds.append(('Z', ()))
     return cmds
 
+
 def _coverage(d, off):
     """Coverage table -> {glyph: index}."""
     fmt = struct.unpack('>H', d[off:off + 2])[0]
@@ -431,6 +460,7 @@ def _coverage(d, off):
         for g in range(start, end + 1):
             out[g] = base + g - start
     return out
+
 
 def _class_def(d, off):
     """ClassDef table -> {glyph: class}; unlisted glyphs are class 0."""
@@ -447,6 +477,7 @@ def _class_def(d, off):
             for g in range(lo, hi + 1):
                 out[g] = cls
     return out
+
 
 def _pair_subtable(d, st, pairs):
     fmt, cov_off, vf1, vf2 = struct.unpack('>HHHH', d[st:st + 8])
@@ -493,6 +524,7 @@ def _pair_subtable(d, st, pairs):
                     for g2 in by_class2[c2]:
                         pairs.setdefault((g1, g2), adj)
 
+
 def _legacy_kern(font):
     """Pairs from the old TrueType 'kern' table, which pre-OpenType fonts use instead of GPOS."""
     d = font.data
@@ -512,6 +544,7 @@ def _legacy_kern(font):
                     pairs[(left, right)] = value
         pos += length or 6
     return pairs
+
 
 def _read_kerning(font):
     """Pair adjustments from the GPOS 'kern' feature -> {(left, right): x-advance in font units}."""
@@ -583,65 +616,164 @@ def _read_colors(font):
 
 def _read_substitutions(font):
     """GSUB -> ({lookup index: (kind, table)}, the lookup indices of ccmp, rlig, liga, and calt in order), for single
-    substitutions ({glyph: glyph}), ligatures ({first glyph: [(rest, ligature), ...]}, longest first, as fonts list
-    them), and chained contexts in coverage form ([(backtrack, input, lookahead, [(position, lookup), ...]), ...]).
-    Other kinds and forms are left out, and their glyphs stay as they are."""
-    d, base = font.data, font.tables['GSUB'][0]
+    substitutions ({glyph: glyph}), multiple ones ({glyph: (glyph, ...)}), ligatures ({first glyph: [(rest, ligature),
+    ...]}, longest first, as fonts list them), and chained contexts in class or coverage form ([(backtrack, input,
+    lookahead, [(position, lookup), ...]), ...]). Other kinds and forms are left out, and their glyphs stay as they
+    are."""
+    return _read_layout(font, 'GSUB', (b'ccmp', b'rlig', b'liga', b'calt'))
+
+
+def _read_layout(font, tag, features):
+    """GSUB's substitutions (see _read_substitutions) or GPOS's positionings, single ({glyph: (x placement, x
+    advance)}) and chained contexts as GSUB's, for the lookups that `features` name, in lookup order."""
+    d, base = font.data, font.tables[tag][0]
     _script_off, feature_off, lookup_off = [base + v for v in struct.unpack('>HHH', d[base + 4:base + 10])]
     wanted = set()
     for i in range(struct.unpack('>H', d[feature_off:feature_off + 2])[0]):
         rec = feature_off + 2 + 6 * i
-        if d[rec:rec + 4] in (b'ccmp', b'rlig', b'liga', b'calt'):
+        if d[rec:rec + 4] in features:
             f = feature_off + struct.unpack('>H', d[rec + 4:rec + 6])[0]
             n = struct.unpack('>H', d[f + 2:f + 4])[0]
             wanted.update(struct.unpack('>%dH' % n, d[f + 4:f + 4 + 2 * n]))
-    covered = lambda st, offs: [set(_coverage(d, st + o)) for o in offs]
+    # Lookup kinds as GSUB numbers them: GPOS's single positioning is 1 in both, its chained context 8 is read as 6
+    extension, chained = (7, 6) if tag == 'GSUB' else (9, 8)
     lookups = {}
     for index in range(struct.unpack('>H', d[lookup_off:lookup_off + 2])[0]):
         lo = lookup_off + struct.unpack('>H', d[lookup_off + 2 + 2 * index:lookup_off + 4 + 2 * index])[0]
         kind, _flag, n_sub = struct.unpack('>HHH', d[lo:lo + 6])
-        table = {} if kind in (1, 4) else []
+        table, read = None, 0
         for j in range(n_sub):
             st, real = lo + struct.unpack('>H', d[lo + 6 + 2 * j:lo + 8 + 2 * j])[0], kind
-            if kind == 7:
+            if kind == extension:
                 real, delta = struct.unpack('>HI', d[st + 2:st + 8])
                 st += delta
             fmt = struct.unpack('>H', d[st:st + 2])[0]
-            if real == 1:
-                cov = _coverage(d, st + struct.unpack('>H', d[st + 2:st + 4])[0])
+            if table is None:
+                table = [] if real == chained else {}
+            cov = (lambda: _coverage(d, st + struct.unpack('>H', d[st + 2:st + 4])[0]))
+            if real == 1 and tag == 'GSUB':
                 if fmt == 1:
                     delta = struct.unpack('>h', d[st + 4:st + 6])[0]
-                    found = {g: (g + delta) & 0xFFFF for g in cov}
+                    found = {g: (g + delta) & 0xFFFF for g in cov()}
                 else:
                     n = struct.unpack('>H', d[st + 4:st + 6])[0]
                     subs = struct.unpack('>%dH' % n, d[st + 6:st + 6 + 2 * n])
-                    found = {g: subs[i] for g, i in cov.items()}
+                    found = {g: subs[i] for g, i in cov().items()}
                 table.update({g: v for g, v in found.items() if g not in table})
-            elif real == 4:
-                cov = _coverage(d, st + struct.unpack('>H', d[st + 2:st + 4])[0])
+            elif real == 1:
+                value = struct.unpack('>H', d[st + 4:st + 6])[0]
+                if fmt == 1:
+                    found = dict.fromkeys(cov(), _value(d, st + 6, value)[0])
+                else:
+                    size = _value(d, st, value)[1]
+                    found = {g: _value(d, st + 8 + size * i, value)[0] for g, i in cov().items()}
+                table.update({g: v for g, v in found.items() if g not in table})
+            elif real == 2 and tag == 'GSUB':
+                offsets = struct.unpack('>%dH' % struct.unpack('>H', d[st + 4:st + 6])[0],
+                                        d[st + 6:st + 6 + 2 * struct.unpack('>H', d[st + 4:st + 6])[0]])
+                for g, i in cov().items():
+                    at = st + offsets[i]
+                    n = struct.unpack('>H', d[at:at + 2])[0]
+                    table.setdefault(g, struct.unpack('>%dH' % n, d[at + 2:at + 2 + 2 * n]))
+            elif real == 4 and tag == 'GSUB':
                 n = struct.unpack('>H', d[st + 4:st + 6])[0]
                 sets = struct.unpack('>%dH' % n, d[st + 6:st + 6 + 2 * n])
-                for g, i in cov.items():
+                for g, i in cov().items():
                     at = st + sets[i]
                     for k in range(struct.unpack('>H', d[at:at + 2])[0]):
                         lig = at + struct.unpack('>H', d[at + 2 + 2 * k:at + 4 + 2 * k])[0]
                         glyph, count = struct.unpack('>HH', d[lig:lig + 4])
                         table.setdefault(g, []).append((struct.unpack('>%dH' % (count - 1), d[lig + 4:lig + 2 + 2 *
                                                                                               count]), glyph))
-            elif real == 6 and fmt == 3:
-                at, groups = st + 2, []
-                for _ in range(3):
-                    n = struct.unpack('>H', d[at:at + 2])[0]
-                    groups.append(covered(st, struct.unpack('>%dH' % n, d[at + 2:at + 2 + 2 * n])))
-                    at += 2 + 2 * n
-                n = struct.unpack('>H', d[at:at + 2])[0]
-                records = [struct.unpack('>HH', d[at + 2 + 4 * k:at + 6 + 4 * k]) for k in range(n)]
-                table.append((*groups, records))
+            elif real == chained and fmt in (2, 3):
+                table += _chain(font, d, st, fmt)
             else:
                 continue
-            kind = real
-        lookups[index] = (kind, table)
+            read = 6 if real == chained else real
+        lookups[index] = (read, table if table is not None else {})
     return lookups, sorted(wanted)
+
+
+def _value(d, at, fmt):
+    """A ValueRecord of format `fmt` at `at` -> ((x placement, x advance), its size in bytes); y and device tables are
+    read past."""
+    fields, place, advance = 0, 0, 0
+    for bit in range(8):
+        if fmt & (1 << bit):
+            if bit in (0, 2):
+                v = struct.unpack('>h', d[at + 2 * fields:at + 2 * fields + 2])[0]
+                place, advance = (v, advance) if bit == 0 else (place, v)
+            fields += 1
+    return (place, advance), 2 * fields
+
+
+def _chain(font, d, st, fmt):
+    """A chained context subtable in class (2) or coverage (3) form -> [(backtrack, input, lookahead, [(position,
+    lookup), ...]), ...], each a list of glyph sets, GSUB's and GPOS's alike."""
+    rules = []
+    if fmt == 2:
+        # Each class becomes the set of its glyphs, class 0 every glyph its ClassDef leaves out, and the first glyph's
+        # within the coverage, so that a rule matches as the coverage form does
+        cov = set(_coverage(d, st + struct.unpack('>H', d[st + 2:st + 4])[0]))
+        defs = []
+        for o in struct.unpack('>HHH', d[st + 4:st + 10]):
+            classes = {0: set(range(font.num_glyphs))}
+            for g, c in (_class_def(d, st + o) if o else {}).items():
+                classes.setdefault(c, set()).add(g)
+                classes[0].discard(g)
+            defs.append(classes)
+        n = struct.unpack('>H', d[st + 10:st + 12])[0]
+        for cls, off in enumerate(struct.unpack('>%dH' % n, d[st + 12:st + 12 + 2 * n])):
+            at = st + off
+            for k in range(struct.unpack('>H', d[at:at + 2])[0] if off else 0):
+                rule, groups = at + struct.unpack('>H', d[at + 2 + 2 * k:at + 4 + 2 * k])[0], []
+                for which in range(3):
+                    n = struct.unpack('>H', d[rule:rule + 2])[0] - (which == 1)
+                    groups.append([defs[which].get(c, set()) for c in
+                                   struct.unpack('>%dH' % n, d[rule + 2:rule + 2 + 2 * n])])
+                    rule += 2 + 2 * n
+                groups[1].insert(0, cov & defs[1].get(cls, set()))
+                n = struct.unpack('>H', d[rule:rule + 2])[0]
+                records = [struct.unpack('>HH', d[rule + 2 + 4 * r:rule + 6 + 4 * r]) for r in range(n)]
+                rules.append((*groups, records))
+    else:
+        at, groups = st + 2, []
+        for _ in range(3):
+            n = struct.unpack('>H', d[at:at + 2])[0]
+            groups.append([set(_coverage(d, st + o)) for o in struct.unpack('>%dH' % n, d[at + 2:at + 2 + 2 * n])])
+            at += 2 + 2 * n
+        n = struct.unpack('>H', d[at:at + 2])[0]
+        rules.append((*groups, [struct.unpack('>HH', d[at + 2 + 4 * k:at + 6 + 4 * k]) for k in range(n)]))
+    return rules
+
+
+def _matched(table, gids, i):
+    """The first rule of a chained context that matches at position i: (its input's length, its records), else None."""
+    for back, ahead_in, ahead, records in table:
+        n = len(ahead_in)
+        if (i >= len(back) and i + n + len(ahead) <= len(gids) and
+                all(gids[i - 1 - k] in c for k, c in enumerate(back)) and
+                all(gids[i + k] in c for k, c in enumerate(ahead_in)) and
+                all(gids[i + n + k] in c for k, c in enumerate(ahead))):
+            return n, records
+    return None
+
+
+def _position(lookups, index, gids, placed, i):
+    """Applies a GPOS lookup at position i to `placed` ([x offset, advance] per glyph), in place, and returns where its
+    next match may start."""
+    kind, table = lookups.get(index, (0, None))
+    if kind == 1:
+        x, advance = table.get(gids[i], (0, 0))
+        placed[i][0] += x
+        placed[i][1] += advance
+    elif kind == 6:
+        found = _matched(table, gids, i)
+        if found:
+            for at, nested in found[1]:
+                _position(lookups, nested, gids, placed, i + at)
+            return i + found[0]
+    return i + 1
 
 
 def _substitute(lookups, index, gids, i):
@@ -649,19 +781,23 @@ def _substitute(lookups, index, gids, i):
     kind, table = lookups.get(index, (0, None))
     if kind == 1:
         gids[i] = table.get(gids[i], gids[i])
+    elif kind == 2:
+        if gids[i] in table:
+            sequence = table[gids[i]]
+            gids[i:i + 1] = sequence
+            return i + len(sequence)
     elif kind == 4:
         for rest, lig in table.get(gids[i], ()):
             if tuple(gids[i + 1:i + 1 + len(rest)]) == rest:
                 gids[i:i + 1 + len(rest)] = [lig]
                 break
     elif kind == 6:
-        for back, ahead_in, ahead, records in table:
-            n = len(ahead_in)
-            if (i >= len(back) and i + n + len(ahead) <= len(gids) and
-                    all(gids[i - 1 - k] in c for k, c in enumerate(back)) and
-                    all(gids[i + k] in c for k, c in enumerate(ahead_in)) and
-                    all(gids[i + n + k] in c for k, c in enumerate(ahead))):
-                for at, nested in records:
-                    _substitute(lookups, nested, gids, i + at)
-                return i + n
+        found = _matched(table, gids, i)
+        if found:
+            before = len(gids)
+            for at, nested in found[1]:
+                _substitute(lookups, nested, gids, i + at)
+            # A nested ligature shortens the run, a nested multiple substitution lengthens it: the next match starts
+            # right after what the input became
+            return i + found[0] - (before - len(gids))
     return i + 1

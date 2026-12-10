@@ -158,6 +158,61 @@ def test_the_snfg_font_shapes_names_and_linkages_into_colored_symbols():
                                                                                                 font.gid('b')]
 
 
+def test_alternative_linkages_compose_into_bonds_through_class_form_contexts():
+    font = ttf.TTF(os.path.join(os.path.dirname(ttf.__file__), 'fonts', 'PyranovaSNFG-Regular.ttf'))
+    # Any acceptors, in any number and order, become one bond between the symbols, as listed linkages do
+    for linkage in ('b1-3/4', 'a2-3/6', '?1-3/4/6', 'a1-2/3/4/6', 'b1-4/3'):
+        shaped = font.shape('Gal(%s)GlcNAc' % linkage)
+        assert font.gid('(') not in shaped and font.gid('/') not in shaped and shaped[-1] == font.shape('GlcNAc')[0]
+    assert font.shape('Gal(b1-3/4)GlcNAc') != font.shape('Gal(b1-4/3)GlcNAc')
+    # Its advance is the listed bond's, and an unfinished one stays text
+    width = lambda text: sum(font.width(g) for g in font.shape(text))
+    assert width('Gal(b1-3/4)GlcNAc') == width('Gal(b1-3)GlcNAc')
+    assert font.shape('Gal(b1-3/')[1:] == [font.gid(c) for c in '(b1-3/']
+
+
+def test_modifications_are_labels_centered_over_their_symbol_through_gpos():
+    font = ttf.TTF(os.path.join(os.path.dirname(ttf.__file__), 'fonts', 'PyranovaSNFG-Regular.ttf'))
+    advance = lambda text: sum(a for _, _, a in font.place(text))
+    # A label takes no room on the line: the glycan spaces as it does without its modifications
+    for modified, plain in (('GlcNAc6S', 'GlcNAc'), ('Neu5Ac9Ac(a2-3)Gal3S(b1-4)GlcNAc6S', 'Neu5Ac(a2-3)Gal(b1-4)GlcNAc'),
+                            ('Gal2Me3Me4Me6Me(b1-4)Glc', 'Gal(b1-4)Glc')):
+        assert advance(modified) == advance(plain) and font.place(modified)[0][0] == font.place(plain)[0][0]
+    # Centered by the label's own advances: its middle is the symbol's, within the half unit an odd width leaves
+    (symbol, _, given), *label = font.place('GlcNAc6S')
+    span = sum(font.advances[g] for g, _, _ in label)
+    assert abs(given + span / 2 - font.advances[symbol] / 2) <= 0.5
+    # What GlycoDraw leaves out, -ol and an O before a capital, the label leaves out
+    assert font.shape('GalNAc-ol')[0] == font.shape('GalNAc')[0] and advance('GalNAc-ol') == advance('GalNAc')
+    assert not any(font.outline(g) for g in font.shape('GalNAc-ol')[1:])
+    assert len(font.shape('Glc6OMe')) == len(font.shape('Glc6Me')) + 1 and advance('Glc6OMe') == advance('Glc')
+    # Text without a symbol before it stays text, unmoved
+    assert font.place('6S') == [(font.gid(c), 0, font.advances[font.gid(c)]) for c in '6S']
+
+
+def test_greek_linkages_split_into_runs_of_their_own_still_bond():
+    font = ttf.TTF(os.path.join(os.path.dirname(ttf.__file__), 'fonts', 'PyranovaSNFG-Regular.ttf'))
+    # Shapers that itemize by script set Gal(β1-4)GlcNAc as Gal( | β1-4 | )GlcNAc: the middle run gets its brackets
+    # back through multiple substitutions, the ( before it is the bond's empty start, and the ) after it its end
+    assert font.shape('β1-4') == font.shape('(b1-4)') and font.shape('α2-3/6') == font.shape('(a2-3/6)')
+    start, end = font.shape('Gal(')[-1], font.shape(')GlcNAc')[0]
+    assert font.shape('Gal(')[0] == font.shape('Gal(b1-4)')[0] and font.advances[start] == font.advances[end] == 0
+    split = font.shape('Gal(') + font.shape('β1-4') + font.shape(')GlcNAc')
+    assert sum(font.advances[g] for g in split) == sum(font.advances[g] for g in font.shape('Gal(b1-4)GlcNAc'))
+    # Greek in a sentence stays text, and so does a ( after a space
+    assert font.shape('the α1-3 bond') == [font.gid(c) for c in 'the α1-3 bond']
+    assert font.shape('angle (')[-1] == font.gid('(')
+
+
+def test_a_chained_context_resumes_after_what_its_nested_ligature_made():
+    # A context over two glyphs whose nested ligature joins them: the next match starts at the glyph after the ligature
+    lookups = {0: (6, [([], [{1}, {2}], [], [(0, 1)])]), 1: (4, {1: [((2,), 9)]})}
+    gids, i = [1, 2, 1, 2], 0
+    while i < len(gids):
+        i = ttf._substitute(lookups, 0, gids, i)
+    assert gids == [9, 9]
+
+
 def test_a_web_subset_holds_only_its_characters_and_reads_as_the_font(tmp_path):
     path = os.path.join(os.path.dirname(ttf.__file__), 'fonts', 'Pyranova-Regular.ttf')
     font, text = ttf.TTF(path), 'Neu5Ac(\u03b12-3)Gal \u00c4'
@@ -280,6 +335,7 @@ def test_convex_outlines_cover_what_the_stroke_pieces_cover():
     square = [(20.0, 20.0), (100.0, 20.0), (100.0, 100.0), (20.0, 100.0), (20.0, 20.0)]
     spike = [(60.0, 5.0), (64.0, 110.0), (56.0, 110.0), (60.0, 5.0)]  # an apex past the miter limit is beveled
     seg = [(20.2, 30.1), (95.3, 80.7)]
+
     def both(sub, hw, cap, join, filled = False):
         a = raster._outline([sub], hw, cap, join, filled)
         b = raster._edges(raster.stroke_polys([sub], 2 * hw, cap, join) + ([sub] if filled else []), True)
@@ -472,6 +528,7 @@ def test_embedded_png_images_reach_png_and_pdf(tmp_path):
     assert data.count(b'/Subtype /Image') == 3 and data.count(b'/SMask') == 1
     # Their rows come filtered as in a PNG, by None or Up
     assert data.count(b'/Predictor 15') == 3
+
     def rows(stream, stride):
         out, prev = [], np.zeros(stride, np.uint8)
         for r in range(len(stream) // (stride + 1)):
@@ -516,30 +573,30 @@ def test_ring_label_at_the_origin_is_drawn():
 
 
 def test_svgdraw_writes_what_drawsvg_wrote():
-    d = svgdraw.Drawing(200, 110, origin=(-150.0, -55.0))
-    g = svgdraw.Group(transform='rotate(0 -50.0 0.0)')
-    bond = svgdraw.Path(stroke_width=4.0, stroke='#000000').M(-100, 0).L(0, 0)
+    d = svgdraw.Drawing(200, 110, origin = (-150.0, -55.0))
+    g = svgdraw.Group(transform = 'rotate(0 -50.0 0.0)')
+    bond = svgdraw.Path(stroke_width = 4.0, stroke = '#000000').M(-100, 0).L(0, 0)
     g.append(bond)
-    g.append(svgdraw.Text('b 3', 20.0, path=bond, text_anchor='middle', fill='#000000', valign='middle',
-                          line_offset=-0.5))
-    g.append(svgdraw.Rectangle(-25.0, -25.0, 50, 50, fill='#FCC326', stroke_width=2.0, stroke='#000000'))
-    g.append(svgdraw.Circle(-100, 0, 25.0, fill='#0090BC', stroke_width=2.0, stroke='#000000'))
+    g.append(svgdraw.Text('b 3', 20.0, path = bond, text_anchor = 'middle', fill = '#000000', valign = 'middle',
+                          line_offset = -0.5))
+    g.append(svgdraw.Rectangle(-25.0, -25.0, 50, 50, fill = '#FCC326', stroke_width = 2.0, stroke = '#000000'))
+    g.append(svgdraw.Circle(-100, 0, 25.0, fill = '#0090BC', stroke_width = 2.0, stroke = '#000000'))
     d.append(g)
     assert d.as_svg() == SNFG_SVG
 
 
 def test_svgdraw_defs_duplicates_and_text_forms():
     # Expected output is what drawsvg 2.4 writes for the same calls
-    d = svgdraw.Drawing(10, 10, id_prefix='g_')
+    d = svgdraw.Drawing(10, 10, id_prefix = 'g_')
     carrier = svgdraw.Path().M(0, 0).L(1, 1)
     glow = svgdraw.RadialGradient(1, 2, 3)
-    glow.add_stop(0, 'red', opacity=0.5)
-    twice, own = svgdraw.Circle(0, 0, 1), svgdraw.Circle(0, 0, 2, id='own')
-    shape = svgdraw.Lines(0, 0, 1, 1, 2, 0, close=True).C(1, 2, 3, 4, 5, 6)
-    d.append(svgdraw.Group([svgdraw.Text('A&B', 5, path=carrier, text_anchor='end', line_offset=-3.15),
-                            svgdraw.Text('f', 5, path=carrier, center=True), svgdraw.Text('', 5, path=carrier),
-                            svgdraw.Text('a\nb', 5, 1, 2), svgdraw.Text('c', 5, 1, 2, center=True),
-                            svgdraw.Circle(1, 2, 3, fill=glow), twice, twice, own, own, shape]))
+    glow.add_stop(0, 'red', opacity = 0.5)
+    twice, own = svgdraw.Circle(0, 0, 1), svgdraw.Circle(0, 0, 2, id = 'own')
+    shape = svgdraw.Lines(0, 0, 1, 1, 2, 0, close = True).C(1, 2, 3, 4, 5, 6)
+    d.append(svgdraw.Group([svgdraw.Text('A&B', 5, path = carrier, text_anchor = 'end', line_offset = -3.15),
+                            svgdraw.Text('f', 5, path = carrier, center = True), svgdraw.Text('', 5, path = carrier),
+                            svgdraw.Text('a\nb', 5, 1, 2), svgdraw.Text('c', 5, 1, 2, center = True),
+                            svgdraw.Circle(1, 2, 3, fill = glow), twice, twice, own, own, shape]))
     assert d.as_svg() == """<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
      width="10" height="10" viewBox="0 0 10 10">
@@ -601,7 +658,7 @@ def test_upright_image_route_matches_general_route(ctm, scale, kind):
     alpha = {'opaque': None, 'half': None, 'dense': rng.integers(0, 256, (h, w)).astype(np.uint8),
              'sparse': (rng.random((h, w)) < 0.05) * rng.integers(1, 256, (h, w)).astype(np.uint8),
              'clear': np.zeros((h, w), np.uint8)}[kind]
-    op, _ = _image_op(w, h, ctm, alpha, 0.5 if kind == 'half' else 1.0)
+    op, _ = _image_op(w, h, ctm, alpha = alpha, fill_alpha = 0.5 if kind == 'half' else 1.0)
     fast = raster.render([op], 100, 100, scale, scale, (1.0, 1.0, 1.0))
     assert np.abs(fast.astype(int) - _rotated_route(op, scale).astype(int)).max() <= 1
 
@@ -813,6 +870,7 @@ def test_very_large_page_compresses_at_a_lower_level():
     c.save()
     assert len(_pdf_streams(target.getvalue())[0]) > 1 << 20
 
+
 def test_a_page_of_millions_of_pixels_converts_in_parts_alike():
     c = pdfwrite.Canvas(BytesIO(), pagesize = (300, 300))
     c.setFillGradient('radial', (150, 150, 200), [(0.0, (0.9, 0.2, 0.1, 0.9)), (1.0, (0.1, 0.3, 0.8, 0.4))])
@@ -851,9 +909,9 @@ def test_strokes_blend_once_as_strokes_painted_in_turn(size, dash):
     # pieces, and over a small box as a whole array
     wave = [(size * (0.05 + 0.9 * i / 39), size * (0.5 + 0.35 * math.sin(i / 4))) for i in range(40)]
     widths, alphas = [8.4, 5.4, 3.2, 2.0], [0.06, 0.1, 0.2, 1.0]
-    ops, together = _strokes_page(size, True, wave, widths, alphas, dash)
+    ops, together = _strokes_page(size, True, wave, widths, alphas, dash = dash)
     assert [op['kind'] for op in ops] == ['strokes']
-    _, apart = _strokes_page(size, False, wave, widths, alphas, dash)
+    _, apart = _strokes_page(size, False, wave, widths, alphas, dash = dash)
     assert np.abs(together.astype(int) - apart.astype(int)).max() <= 1 and (together < 250).sum() > 1000
 
 
@@ -901,6 +959,7 @@ def test_rectangles_cover_and_fill_exactly_as_the_running_sums_would(monkeypatch
         if k % 5 == 0:
             y[1] = y[0] + rng.random()
         rects.append(raster._edges([[(x[0], y[0]), (x[1], y[0]), (x[1], y[1]), (x[0], y[1])]], True))
+
     def drawn():
         img = raster.Image(260, 260)
         img.buf[:] = 0.5
@@ -1102,7 +1161,7 @@ def test_a_sticker_cuts_around_shapes_and_text_only():
     c = _canvas(sticker = True)
     c.ops.append(dict(c.ops[0], kind = 'image', w = 1, h = 1, rgb = b'\xff\0\0', alpha = None))
     assert _pdf(c).startswith(b'%PDF')
-    assert _pixels(c, 1.0)[..., 3].any()
+    assert _pixels(c, scale = 1.0)[..., 3].any()
     c.ops.append(dict(c.ops[0], kind = 'markers', xs = [1.0], ys = [1.0]))
     assert _pdf(c).startswith(b'%PDF')
 
@@ -1420,11 +1479,13 @@ def test_without_threads_every_pool_runs_its_jobs_in_turn_to_the_same_pixels(mon
     c.translate(50, 50)
     c.scale(200, 200)
     c.drawImage(raster.encode_png(px))
+
     def made():
         page = raster.render(c.ops, 300, 300, 4.0, 4.0, (1.0, 1.0, 1.0))
         return page, raster.encode_png(page), raster.encode_tiff(page), raster.encode_apng([page, page[::-1]])
     threaded = made()
     monkeypatch.setattr(raster, 'THREADED', False)
+
     def refuse(self):
         raise RuntimeError("can't start new thread")
     monkeypatch.setattr(threading.Thread, 'start', refuse)
@@ -1513,6 +1574,7 @@ def _untiff(data):
         tags[tag] = (raw if kind in (2, 7) else
                      [struct.unpack('<II', raw[8 * j:8 * j + 8]) for j in range(n)] if kind == 5
                      else list(struct.unpack('<%d%s' % (n, 'H' if kind == 3 else 'I'), raw)))
+
     def unlzw(blob):
         bits = ''.join(format(b, '08b') for b in blob)
         out, table, width, pos, prev = bytearray(), [bytes([i]) for i in range(256)] + [b'', b''], 9, 0, None
@@ -1698,6 +1760,7 @@ def test_lzw_ends_where_its_last_code_widens_or_fills_the_table():
     # Every pair of bytes once, so each byte costs a code and an entry: 254 bytes end on the entry that widens the
     # codes to 10 bits, and 3,836 on the one that fills the table
     k, seq, word = 256, [], [0, 0, 0]
+
     def walk(t, p):
         if t > 2:
             if 2 % p == 0:
