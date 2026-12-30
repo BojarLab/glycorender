@@ -189,7 +189,8 @@ class TTF:
         the whole run in lookup order. Pair kerning stays with kern()."""
         gids = self.shape(text)
         if self._gpos_cache is None:
-            self._gpos_cache = _read_layout(self, 'GPOS', (b'kern', b'dist', b'mark')) if 'GPOS' in self.tables else ({}, [])
+            self._gpos_cache = (_read_layout(self, 'GPOS', (b'kern', b'dist', b'mark')) if 'GPOS' in self.tables else
+                                ({}, []))
         lookups, wanted = self._gpos_cache
         last = len(self.advances) - 1
         placed = [[0, self.advances[min(g, last)] if self.advances else 0] for g in gids]
@@ -224,15 +225,7 @@ def subset(font, gids):
     d, tables = font.data, font.tables
     if 'glyf' not in tables or 'loca' not in tables:
         return d  # CFF-flavoured or otherwise unsupported: ship it whole
-    head_off = tables['head'][0]
-    long_loca = struct.unpack('>h', d[head_off+50:head_off+52])[0]
-    g_off, _ = tables['glyf']
-    l_off, _ = tables['loca']
-    n = font.num_glyphs
-    if long_loca:
-        loca = list(struct.unpack('>%dI' % (n+1), d[l_off:l_off+4*(n+1)]))
-    else:
-        loca = [2*v for v in struct.unpack('>%dH' % (n+1), d[l_off:l_off+2*(n+1)])]
+    loca, g_off, n = font._loca(), tables['glyf'][0], font.num_glyphs
     keep, pending = set(), list(gids) + [0]
     while pending:  # composite glyphs pull in their components
         gid = pending.pop()
@@ -571,8 +564,8 @@ def _read_kerning(font):
             continue
         lo = lookup_off + struct.unpack('>H', d[lookup_off + 2 + 2 * idx:lookup_off + 4 + 2 * idx])[0]
         kind, _flag, n_sub = struct.unpack('>HHH', d[lo:lo + 6])
-        # Within a lookup the first subtable holding a pair wins (fonts list their exceptions ahead of the class
-        # kerning, e.g. Comfortaa's 'Q.' and 'D.'); separate lookups add up
+        # Within a lookup the first subtable holding a pair wins, as fonts list their exceptions ahead of the class
+        # kerning; separate lookups add up
         found = {}
         for j in range(n_sub):
             st = lo + struct.unpack('>H', d[lo + 6 + 2 * j:lo + 8 + 2 * j])[0]

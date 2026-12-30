@@ -2,7 +2,7 @@
 import re
 import zlib
 from collections import Counter
-from xml.sax.saxutils import escape
+from html import escape
 from .pdfwrite import fmt, _inv, _mul
 
 # Stands for what the ids of a document start with until its text is known: they must differ between documents pasted
@@ -29,7 +29,7 @@ def _hex(rgb):
 
 
 def _gradient(op, grads, prefix):
-    """Register the op's radial gradient and return the paint reference for it."""
+    """Register the op's gradient and return the paint reference for it."""
     key = op['fill_grad']
     if key not in grads:
         grads[key] = '%s%d' % (prefix, len(grads))
@@ -144,7 +144,8 @@ def emit(ops, width, height, shadow = None, sticker = None, title = '', desc = '
                 is_path = op['kind'] == 'path'
                 filled = not is_path or op['fill']
                 line = (op['line_width'] if is_path and op['stroke'] else 0.0) + 2 * grow
-                # Chromium's stroker punches holes into glyph quads tighter than the cut is wide, so cut along their chords
+                # Chromium's stroker punches holes into glyph quads tighter than the cut is wide, so cut along their
+                # chords
                 body.append('<path %s%s stroke-width="%s" />' % (
                     _shape(d if is_path else re.sub(r'Q\S+ \S+ ', 'L', d), op, undo),
                     (' fill-rule="evenodd"' if op.get('even_odd') else '') if filled else ' fill="none"', fmt(line)))
@@ -161,33 +162,24 @@ def emit(ops, width, height, shadow = None, sticker = None, title = '', desc = '
         else:
             el = _element(d, op, True, False, undo)
         body.append(_clipped(el, op, clips, prefix))
-    defs, entries = '', []
+    entries = []
     for (box, ctm), name in clips.items():
-        entries.append('<clipPath id="%s"><rect x="%s" y="%s" width="%s" height="%s" transform="matrix(%s)" /></clipPath>'
-                       % ((name,) + tuple(fmt(v) for v in box) + (' '.join(fmt(v) for v in _mul(ctm, undo)),)))
-    defs = ''.join(entries)
-    if grads:
-        for (kind, geo, stops), name in grads.items():
-            inner = ''.join('<stop offset="%s" stop-color="%s" stop-opacity="%s" />'
-                            % (fmt(o), _hex(c[:3]), fmt(c[3])) for o, c in stops)
-            if kind == 'radial':
-                entries.append(
-                    '<radialGradient id="%s" gradientUnits="userSpaceOnUse" cx="%s" cy="%s" r="%s">%s</radialGradient>'
-                    % ((name,) + tuple(fmt(v) for v in geo) + (inner,)))
-            else:
-                entries.append(
-                    '<linearGradient id="%s" gradientUnits="userSpaceOnUse" x1="%s" y1="%s" x2="%s" y2="%s">%s</linearGradient>'
-                    % ((name,) + tuple(fmt(v) for v in geo) + (inner,)))
-        defs = ''.join(entries)
+        entries.append('<clipPath id="%s"><rect x="%s" y="%s" width="%s" height="%s" transform="matrix(%s)" />'
+                       '</clipPath>' % (name, *map(fmt, box), ' '.join(fmt(v) for v in _mul(ctm, undo))))
+    for (kind, geo, stops), name in grads.items():
+        inner = ''.join('<stop offset="%s" stop-color="%s" stop-opacity="%s" />' % (fmt(o), _hex(c[:3]), fmt(c[3]))
+                        for o, c in stops)
+        axes = ('cx', 'cy', 'r') if kind == 'radial' else ('x1', 'y1', 'x2', 'y2')
+        entries.append('<%sGradient id="%s" gradientUnits="userSpaceOnUse" %s>%s</%sGradient>' % (
+            kind, name, ' '.join('%s="%s"' % (a, fmt(v)) for a, v in zip(axes, geo)), inner, kind))
     if shadow:
-        defs += _filter(shadow, prefix + 'shadow')
-    if defs:
-        defs = '<defs>%s</defs>\n' % defs
+        entries.append(_filter(shadow, prefix + 'shadow'))
+    defs = '<defs>%s</defs>\n' % ''.join(entries) if entries else ''
     # A sharp miter stays one in a browser as in the PNG and the PDF, whose limit is 10 where SVG's default is 4
     miter = any(op['kind'] == 'path' and op['stroke'] and not op['join'] and len(op['path']) > 2 for op, _ in shapes)
     said = [(k, v) for k, v in (('title', title), ('desc', desc)) if v]
     label = ' role="img" aria-labelledby="%s"' % ' '.join(prefix + k for k, _ in said) if said else ''
-    defs = ''.join('<%s id="%s%s">%s</%s>\n' % (k, prefix, k, escape(v), k) for k, v in said) + defs
+    defs = ''.join('<%s id="%s%s">%s</%s>\n' % (k, prefix, k, escape(v, quote = False), k) for k, v in said) + defs
     doc = ('<?xml version="1.0" encoding="UTF-8"?>\n'
            '<svg xmlns="http://www.w3.org/2000/svg" width="%s" height="%s" viewBox="0 0 %s %s"%s%s>\n'
            '%s<g transform="matrix(%s)">\n%s\n</g>\n</svg>\n'

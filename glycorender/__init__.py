@@ -4,7 +4,8 @@ _RENDER = ('convert_chem_to_file', 'convert_svg_to_pdf', 'convert_svg_to_png', '
 
 
 def __getattr__(name):
-    # Loaded when asked for: render, with the SVG parser behind it, is not needed to build a drawing (svgdraw) or by viscose, and importing importlib.metadata took a quarter of the time of importing glycorender
+    # Loaded when asked for: render, with the SVG parser behind it, is not needed to build a drawing (svgdraw) or by
+    # viscose, and importing importlib.metadata took a quarter of the time of importing glycorender
     if name in _RENDER:
         from . import render
         return getattr(render, name)

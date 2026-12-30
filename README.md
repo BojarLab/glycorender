@@ -17,7 +17,8 @@ A bespoke SVG to PDF/PNG renderer for the GlycoDraw platform, specialized in acc
 - Special handling for monosaccharide properties like "Df" with proper styling
 - Gradient fills for circles and shapes
 - Precise connection path rendering between glycan elements
-- Support for various SVG path commands
+- Support for every SVG path command, named colors, and opacity
+- Tagged PDFs that carry the drawing's alt text, with labels that can be searched and copied
 - Text in Century Gothic wherever it is installed, and elsewhere in the bundled Pyranova, regular, bold, and italic, which takes exactly Century Gothic's room, so a drawing lays out alike on every machine
 - Pyranova SNFG, a color font of the Symbol Nomenclature for Glycans: monosaccharide names and linkages typed in it, such as `Neu5Ac(a2-3)Gal(b1-4)GlcNAc`, become symbols joined by labeled bonds, as GlycoDraw draws them, in browsers, viscose labels, and Word
 
@@ -78,10 +79,10 @@ Render a general matplotlib-style SVG (e.g., a figure with embedded glycans) wit
 
 ## Supported SVG Elements
 
-- `<path>`: Support for path commands (M, L, H, V, C, Q, Z, etc.); with `chem=True`, RDKit's bonds keep the caps and joins it states
+- `<path>`: Support for all path commands (M, L, H, V, C, S, Q, T, A, Z), absolute and relative; with `chem=True`, RDKit's bonds keep the caps and joins it states
 - `<circle>` and `<ellipse>`: Support for plain and gradient-filled shapes
 - `<rect>`: Support for rectangles with stroke and fill
-- `<text>` and `<textPath>`: Support for text placement along paths with proper orientation
+- `<text>` and `<textPath>`: Support for text placement along paths with proper orientation, and for text at a point, on one or more lines
 - `<defs>`: Support for path and gradient definitions
 - `<radialGradient>` and `<linearGradient>`: Support for gradients with stops
 

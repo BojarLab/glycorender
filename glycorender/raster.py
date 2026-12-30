@@ -2,6 +2,7 @@
 import math, os, struct, sys, zlib
 from concurrent.futures import Future, ThreadPoolExecutor
 import numpy as np
+from .pdfwrite import _mul
 
 SS = 4  # vertical subsamples per pixel; horizontal coverage is analytic
 # From a box of this many pixels on, coverage asked for as sparse is computed on tiles of TILE by TILE pixels, only
@@ -31,13 +32,6 @@ _BERNSTEIN = {n: ((1 - t)**3, 3*(1 - t)**2*t, 3*(1 - t)*t**2, t**3)
 def _apply(ctm, x, y):
     a, b, c, d, e, f = ctm
     return (a * x + c * y + e, b * x + d * y + f)
-
-
-def _mul(m, n):
-    """m then n (row-vector convention, matching PDF cm)."""
-    a, b, c, d, e, f = m
-    A, B, C, D, E, F = n
-    return (a*A + b*C, a*B + b*D, c*A + d*C, c*B + d*D, e*A + f*C + E, e*B + f*D + F)
 
 
 def _inv(m):
@@ -703,14 +697,9 @@ class Image:
     def paint_grad(self, edges, grad, ctm, alpha, even_odd = False, box = None, simple = False):
         """Fill `edges` with a radial gradient evaluated per pixel in the op's user space."""
         inv = _inv(ctm)
-        if inv is None or not len(edges) or alpha <= 0: return
-        lo = box[:2] if box else (-1e9, -1e9)
-        hi = box[2:] if box else (1e9, 1e9)
-        x0 = max(0, int(math.floor(max(edges[:, [0, 2]].min(), lo[0]))))
-        x1 = min(self.w, int(math.ceil(min(edges[:, [0, 2]].max(), hi[0]))) + 1)
-        y0 = max(0, int(math.floor(max(edges[:, [1, 3]].min(), lo[1]))))
-        y1 = min(self.h, int(math.ceil(min(edges[:, [1, 3]].max(), hi[1]))) + 1)
-        if x1 <= x0 or y1 <= y0: return
+        span = self._span(edges, box) if inv is not None and len(edges) and alpha > 0 else None
+        if span is None: return
+        x0, y0, x1, y1 = span
         cov = coverage(edges, x0, y0, x1 - x0, y1 - y0, even_odd, simple)
         if not cov.any(): return
         kind, geo, stops = grad
@@ -1204,11 +1193,12 @@ def render(ops, width, height, scale_x = 1.0, scale_y = 1.0, background = None, 
         img.buf[:3] = np.asarray(shadow['color'], dtype = np.float64)[:, None, None] * a
         img.buf[3] = a
     for a, color in layers if sticker else ():
-        # In place, plane by plane: the whole page, so temporaries cost more than the arithmetic
-        rest = 1 - a
-        for c, v in enumerate(tuple(color) + (1.0,)):
+        # In place, a plane per thread: the whole page, so temporaries cost more than the arithmetic
+        rest, col = 1 - a, (*color, 1.0)
+        def cut(c):
             img.buf[c] *= rest
-            img.buf[c] += a * v
+            img.buf[c] += a if col[c] == 1 else a * col[c]
+        _in_threads(cut, range(4))
     def in_turn():
         # Each op, and after one under a clip that is not axis-aligned, what that clip keeps out put back as it was
         for op in ops:
@@ -1310,6 +1300,5 @@ def render(ops, width, height, scale_x = 1.0, scale_y = 1.0, background = None, 
         rest = 1 - sub[3]
         def add(c):
             sub[c] += planes[c] * rest
-        with workers(4) as pool:
-            list(pool.map(add, range(4)))
+        _in_threads(add, range(4))
     return img.rgb(background)

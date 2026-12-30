@@ -257,9 +257,14 @@ def _font_streams(ttf, kept):
     """A font's subset and ToUnicode map for a glyph set, deflated, and the length of the raw subset. Drawings keep
     using the same few glyph sets, and these streams were a third of the time a small PDF took."""
     raw = subset(ttf, kept)
-    # Map only the glyphs the page uses; the whole cmap made up ~40% of a typical GlycoDraw PDF
-    used = set(kept)
-    pairs = sorted((g, ch) for ch, g in ttf.cmap.items() if g in used)
+    # Map only the glyphs the page uses; the whole cmap made up ~40% of a typical GlycoDraw PDF. A glyph of several
+    # characters stands for its first one outside the private use area: Century Gothic draws the hyphen and the soft
+    # hyphen with one glyph, and readers took the latter, so that no search for 'b1-4' found it
+    used, chars = set(kept), {}
+    for ch, g in sorted(ttf.cmap.items(), key = lambda v: (0xE000 <= v[0] < 0xF900, v[0])):
+        if g in used:
+            chars.setdefault(g, ch)
+    pairs = sorted(chars.items())
     cmap = ('/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapName /A def /CMapType 2 def\n'
             '1 begincodespacerange <0000> <FFFF> endcodespacerange\n')
     for i in range(0, len(pairs), 100):
@@ -329,9 +334,7 @@ class Canvas:
         self.state['dash'] = ([float(v) for v in pattern], float(phase)) if pattern else None
     # --- transforms ---
     def transform(self, a, b, c, d, e, f):
-        m, n = self.state['ctm'], (a, b, c, d, e, f)
-        self.state['ctm'] = (n[0]*m[0] + n[1]*m[2], n[0]*m[1] + n[1]*m[3], n[2]*m[0] + n[3]*m[2],
-                             n[2]*m[1] + n[3]*m[3], n[4]*m[0] + n[5]*m[2] + m[4], n[4]*m[1] + n[5]*m[3] + m[5])
+        self.state['ctm'] = _mul((a, b, c, d, e, f), self.state['ctm'])
     def translate(self, dx, dy):
         self.transform(1, 0, 0, 1, dx, dy)
     def scale(self, sx, sy):
@@ -415,31 +418,46 @@ class Canvas:
         bpp = {0: 1, 2: 3, 4: 2, 6: 4}.get(head[3]) if head and head[2] == 8 and not head[6] else None
         if not bpp: return
         w, h = head[0], head[1]
-        raw, stride = zlib.decompress(b''.join(idat)), w * bpp
-        prev, rows = bytearray(stride), []
-        for r in range(h):
-            f, line = raw[r * (stride + 1)], bytearray(raw[r * (stride + 1) + 1:(r + 1) * (stride + 1)])
-            # Up and None are whole-row operations; Sub runs along each channel; Average and Paeth chain byte by byte.
-            # Up on numpy: a large figure's shadow, 26 million bytes, took 2.4 s through a generator and takes 0.03 s
-            if f == 2: line = bytearray((np.frombuffer(line, np.uint8) + np.frombuffer(prev, np.uint8)).tobytes())
-            if f == 1:
-                line = bytearray(np.add.accumulate(np.frombuffer(line, np.uint8).reshape(-1, bpp), axis=0,
-                                                   dtype=np.uint8).tobytes())
-            for i in range(stride) if f in (3, 4) else ():
-                a = line[i - bpp] if i >= bpp else 0
-                if f == 3:
-                    line[i] = (line[i] + ((a + prev[i]) >> 1)) & 255
-                else:
-                    b, c = prev[i], prev[i - bpp] if i >= bpp else 0
-                    pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
-                    line[i] = (line[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
-            rows.append(line)
-            prev = line
-        px, rgb = b''.join(rows), bytearray(w * h * 3)
-        for k in range(3):
-            rgb[k::3] = px[(k if bpp > 2 else 0)::bpp]
+        raw = np.frombuffer(zlib.decompress(b''.join(idat)), np.uint8)[:h * (w * bpp + 1)].reshape(h, -1)
+        kinds, px = raw[:, 0], raw[:, 1:].reshape(h, w, bpp)
+        # Average and Paeth, which Pillow and so matplotlib write, take each byte from its left, upper, and upper left
+        # neighbors. A diagonal of the image costs about as much as 100 bytes one by one
+        if np.count_nonzero(kinds > 2) * w * bpp < 100 * (h + w):
+            px, above = px.copy(), np.zeros((w, bpp), np.uint8)
+            for r, kind in enumerate(kinds.tolist()):
+                # Up and None are whole-row operations, and Sub runs along each channel
+                if kind == 1:
+                    np.add.accumulate(px[r], axis = 0, out = px[r])
+                elif kind == 2:
+                    px[r] += above
+                elif kind:
+                    line, up = ([0] * bpp + v.ravel().tolist() for v in (px[r], above))
+                    for i in range(bpp, len(line)):
+                        a, b, c = line[i - bpp], up[i], up[i - bpp]
+                        pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
+                        line[i] = line[i] + ((a + b) >> 1 if kind == 3 else a if pa <= pb and pa <= pc else
+                                             b if pb <= pc else c) & 255
+                    px[r] = np.reshape(line[bpp:], (w, bpp))
+                above = px[r]
+        else:
+            # The pixels of one diagonal, row + column, need only the two diagonals before it, so they are undone at
+            # once. Row r stands r + 2 places further on, which makes each diagonal a row of `lined`, whose first column
+            # and the places left of each row are the zeros beyond the image
+            lined, rows = np.zeros((h + w + 1, h + 1, bpp), np.int16), np.arange(h)[:, None]
+            lined[rows + np.arange(w) + 2, rows + 1] = px
+            for t in range(2, h + w + 1):
+                r0, r1 = max(0, t - 1 - w), min(h, t - 1)
+                a, b, c = lined[t - 1, r0 + 1:r1 + 1], lined[t - 1, r0:r1], lined[t - 2, r0:r1]
+                pa, pb, pc = np.abs(b - c), np.abs(a - c), np.abs(a + b - 2 * c)
+                paeth = np.where((pa <= pb) & (pa <= pc), a, np.where(pb <= pc, b, c))
+                here = lined[t, r0 + 1:r1 + 1]
+                here += np.choose(kinds[r0:r1, None], (0, a, b, (a + b) >> 1, paeth))
+                here &= 255
+            px = lined[rows + np.arange(w) + 2, rows + 1].astype(np.uint8)
+        rgb = px[:, :, :3] if bpp > 2 else np.repeat(px[:, :, :1], 3, axis = 2)
         op = dict(self.state)
-        op.update(kind = 'image', w = w, h = h, rgb = bytes(rgb), alpha = px[bpp - 1::bpp] if bpp in (2, 4) else None)
+        op.update(kind = 'image', w = w, h = h, rgb = rgb.tobytes(),
+                  alpha = px[:, :, -1].tobytes() if bpp in (2, 4) else None)
         self.ops.append(op)
 
     # --- metadata ---
@@ -554,15 +572,6 @@ class Canvas:
             return ('%s setcolorspace << /ImageType 1 /Width %d /Height %d /BitsPerComponent 8 /Decode [%s] '
                     '/ImageMatrix [%d 0 0 %d 0 %d] /DataSource currentfile /ASCII85Decode filter /FlateDecode filter '
                     '>> image\n%s~>' % (space, w, h, ' '.join(['0 1'] * n), w, -h, h, data), )
-        def colors(px):
-            # Each color once through `cmyk`, as an image holds few beside its many pixels
-            if self.cmyk is None:
-                return px, 3
-            rgb = np.frombuffer(px, np.uint8).reshape(-1, 3)
-            found, back = np.unique(rgb[:, 0].astype(np.int32) << 16 | rgb[:, 1].astype(np.int32) << 8 | rgb[:, 2],
-                                    return_inverse = True)
-            cmyk = self.cmyk(np.stack([found >> 16, found >> 8 & 255, found & 255], 1) / 255.0)
-            return (np.clip(cmyk, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)[back.ravel()].tobytes(), 4
         pictures = {}
         for x0, y0, x1, y1, last in regions:
             # On the output's pixel grid, within the page, everything up to the region's last translucent op drawn as
@@ -580,7 +589,7 @@ class Canvas:
                 (box, _mul(m, shift)) for box, m in op['clip'])) for op in below]
             px = raster.render(moved, x1 - x0, y1 - y0, s, s, (1.0, 1.0, 1.0), shadow, sticker)
             h, w = px.shape[:2]
-            body, n = colors(np.ascontiguousarray(px[:, :, :3]).tobytes())
+            body, n = self._image_colors(np.ascontiguousarray(px[:, :, :3]).tobytes())
             pictures.setdefault(last, []).extend([
                 'gsave %s %s translate %s %s scale' % (fmt(x0), fmt(y0), fmt(x1 - x0), fmt(y1 - y0)),
                 image(body, w, h, n), 'grestore'])
@@ -642,7 +651,7 @@ class Canvas:
                 out.append('VCM setmatrix' + ('' if tuple(op['ctm']) == (1, 0, 0, 1, 0, 0) else
                                               ' [%s] concat' % ' '.join(fmt(v) for v in op['ctm'])))
                 if op['kind'] == 'image':
-                    px, n = colors(op['rgb'])
+                    px, n = self._image_colors(op['rgb'])
                     out.append(image(px, op['w'], op['h'], n))
                 elif op['kind'] == 'text':
                     ttf, size = op['ttf'], op['size']
@@ -737,7 +746,9 @@ class Canvas:
             run = []
             page += list(item)
         w, h = self.width, self.height
-        name = title.replace('\\', '\\\\').replace('(', '\\(').replace(')', '\\)')
+        # On one line, as whatever follows a line break in a comment is PostScript to run
+        name = ' '.join(title.splitlines()).encode('latin-1', 'replace').decode('latin-1')
+        name = name.replace('\\', '\\\\').replace('(', '\\(').replace(')', '\\)')
         head = ['%!PS-Adobe-3.0 EPSF-3.0', '%%%%BoundingBox: 0 0 %d %d' % (math.ceil(w - 1e-6), math.ceil(h - 1e-6)),
                 '%%%%HiResBoundingBox: 0 0 %s %s' % (fmt(w), fmt(h)), '%%%%Creator: %s' % creator,
                 '%%%%Title: (%s)' % name, '%%LanguageLevel: 3', '%%Pages: 1']
@@ -768,6 +779,16 @@ class Canvas:
             return '%s %s %s %s' % (*(fmt(v) for v in rgb), operator)
         return '%s %s %s %s %s' % (*(fmt(round(float(v), 4)) for v in self.cmyk(np.array([rgb], float))[0]),
                                    'k' if operator == 'rg' else 'K')
+    def _image_colors(self, px):
+        """An image's RGB bytes as the output takes them, with their number of channels: as they are, or through `cmyk`,
+        each color once, as a layer of marks or a heatmap holds few beside its many pixels."""
+        if self.cmyk is None:
+            return px, 3
+        rgb = np.frombuffer(px, np.uint8).reshape(-1, 3)
+        found, back = np.unique(rgb[:, 0].astype(np.int32) << 16 | rgb[:, 1].astype(np.int32) << 8 | rgb[:, 2],
+                                return_inverse = True)
+        cmyk = self.cmyk(np.stack([found >> 16, found >> 8 & 255, found & 255], 1) / 255.0)
+        return (np.clip(cmyk, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)[back.ravel()].tobytes(), 4
     def _content(self, alphas, shadings, images, forms):
         buf = []
         for op in self.ops:
@@ -948,19 +969,12 @@ class Canvas:
                      '/BitsPerComponent 8 /Filter /FlateDecode /DecodeParms << /Predictor 15 /Columns %d >> '
                      '/Length %d >>\nstream\n'
                      % (op['w'], op['h'], op['w'], len(packed))).encode() + packed + b'\nendstream')
-            px, space = op['rgb'], 'RGB'
-            if self.cmyk is not None:
-                # Each color once, as a layer of marks or a heatmap holds few beside its many pixels
-                rgb = np.frombuffer(px, np.uint8).reshape(-1, 3)
-                found, back = np.unique(rgb[:, 0].astype(np.int32) << 16 | rgb[:, 1].astype(np.int32) << 8 | rgb[:, 2],
-                                        return_inverse = True)
-                cmyk = self.cmyk(np.stack([found >> 16, found >> 8 & 255, found & 255], 1) / 255.0)
-                px, space = (np.clip(cmyk, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)[back.ravel()].tobytes(), 'CMYK'
+            px, n = self._image_colors(op['rgb'])
             packed = deflate_rows(px, op['h'])
             xobj += '/Im%d %d 0 R ' % (i, out.add(
                 ('<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /Device%s /BitsPerComponent 8 %s'
                  '/Filter /FlateDecode /DecodeParms << /Predictor 15 /Colors %d /Columns %d >> /Length %d >>\nstream\n'
-                 % (op['w'], op['h'], space, smask, len(space), op['w'], len(packed))).encode() + packed
+                 % (op['w'], op['h'], {3: 'RGB', 4: 'CMYK'}[n], smask, n, op['w'], len(packed))).encode() + packed
                 + b'\nendstream'))
         for (path, paint, width), name in forms.items():
             # Past the path's own points by as far as a miter at the default limit can reach

@@ -9,7 +9,7 @@ import glycorender
 from glycorender import pdfwrite, raster, svgdraw, svgin, ttf
 from glycorender.pdfwrite import pdfmetrics
 from glycorender.render import (_render_svg_to_pdf_canvas, convert_svg_to_pdf, convert_svg_to_png, font_to_use,
-                                parse_color, parse_path, pdf_to_svg_bytes, simple_svg_to_pdf, simple_svg_to_png)
+                                parse_color, pdf_to_svg_bytes, simple_svg_to_pdf, simple_svg_to_png)
 
 SNFG_SVG = """<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
@@ -38,7 +38,7 @@ def _inflate(blob):
 
 def _canvas(**effects):
     """A rendered display list for SNFG_SVG, with shadow/sticker set the way the public entry points set them."""
-    c = _render_svg_to_pdf_canvas(SNFG_SVG, None, alt_text_info = None)
+    c = _render_svg_to_pdf_canvas(SNFG_SVG, None)
     for k, v in effects.items():
         setattr(c, k, v)
     return c
@@ -56,7 +56,7 @@ def test_parse_color_never_returns_pure_black():
 
 
 def test_parse_path_reads_commands():
-    assert parse_path("M-100,0 L0,0") == [('M', [-100.0, 0.0]), ('L', [0.0, 0.0])]
+    assert svgin.parse_path("M-100,0 L0,0") == [('m', -100.0, 0.0), ('l', 0.0, 0.0)]
 
 
 def test_png_header_matches_requested_width():
@@ -385,7 +385,7 @@ def test_gradient_concave_and_dashed_shapes_reach_the_png():
         '</g>', '<circle cx="20" cy="30" r="15" fill="url(#g)" /><path d="M-140,-40 L-120,-50 L-130,-30 L-110,-35 Z" '
         'fill="#FCC326" stroke="#000000" stroke-width="2.0" /><path d="M-140,45 L40,45" stroke="#000000" '
         'stroke-width="2.0" stroke-dasharray="10,10" fill="none" /></g>')
-    c = _render_svg_to_pdf_canvas(svg, None, alt_text_info = None)
+    c = _render_svg_to_pdf_canvas(svg, None)
     img = raster.render(c.ops, c.width, c.height, 2.0, 2.0, (1.0, 1.0, 1.0))
     assert img[170, 340, 0] > 240 and img[170, 340, 2] < 15  # the gradient's center
     assert img[200, 22:280].min() < 100 and (img[200, 22:280].min(axis = 1) > 200).sum() > 60  # dashes and gaps
@@ -1025,6 +1025,122 @@ def test_rdkit_paths_are_drawn_as_they_stand():
     assert _segments(_render_svg_to_pdf_canvas(_doc(plain), None).ops[-1])[-1] == 'h'
 
 
+def test_pdf_text_maps_each_glyph_to_the_character_people_type():
+    # Century Gothic draws the hyphen and the soft hyphen with one glyph, and a ligature under a private character too
+    font = ttf.TTF(os.path.join(os.path.dirname(ttf.__file__), 'fonts', 'Pyranova-Regular.ttf'))
+    hyphen, fi = font.cmap[ord('-')], font.cmap[ord('f')]
+    font.cmap = {0xAD: hyphen, 0xF001: fi, **font.cmap}
+    found = zlib.decompress(pdfwrite._font_streams(font, (fi, hyphen))[2]).decode()
+    assert '<%04X> <002D>' % hyphen in found and '<%04X> <0066>' % fi in found and '2 beginbfchar' in found
+
+
+@pytest.mark.parametrize('last', [2, 4])
+@pytest.mark.parametrize('h, w', [(1, 9), (9, 1), (7, 40), (40, 7), (150, 200), (200, 150)])
+def test_png_filters_mixed_from_row_to_row_decode_at_any_shape(h, w, last):
+    rng = np.random.default_rng(h)
+    px, kinds = rng.integers(0, 256, (h, w, 4), np.uint8), rng.integers(0, last + 1, h)
+    kinds[-1] = last
+    full, rows = np.zeros((h + 1, w + 1, 4), int), b''
+    full[1:, 1:] = px
+    for r in range(h):
+        a, b, c = full[r + 1, :-1], full[r, 1:], full[r, :-1]
+        pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
+        guess = (0, a, b, (a + b) // 2, np.where((pa <= pb) & (pa <= pc), a, np.where(pb <= pc, b, c)))[kinds[r]]
+        rows += bytes([kinds[r]]) + ((full[r + 1, 1:] - guess) % 256).astype(np.uint8).tobytes()
+    c = pdfwrite.Canvas(None, (10, 10))
+    c.drawImage(b'\x89PNG\r\n\x1a\n' + raster._chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 6, 0, 0, 0))
+                + raster._chunk(b'IDAT', zlib.compress(rows)) + raster._chunk(b'IEND', b''))
+    assert c.ops[0]['rgb'] == px[:, :, :3].tobytes() and c.ops[0]['alpha'] == px[:, :, 3].tobytes()
+
+
+def test_arcs_implicit_lines_and_named_colors_are_drawn():
+    ops = _render_svg_to_pdf_canvas(_doc('<path d="M20,50 A30,30 0 0 1 80,50 Z" fill="red" />'
+                                         '<path d="M10,10 90,10 90,90 Z" fill="rgb(0,0,255)" />'
+                                         '<path d="M0,0 L9,9 L0,9" fill="black" /><path d="" fill="red" />'), None).ops
+    assert _segments(ops[0]) == ['m', 'c', 'c', 'l', 'h'] and ops[0]['fill_rgb'] == (1, 0, 0)
+    assert _segments(ops[1]) == ['m', 'l', 'l', 'l', 'h'] and ops[1]['fill_rgb'] == (0, 0, 1)
+    assert len(ops) == 3 and ops[2]['fill_rgb'] == parse_color('black') == parse_color('no such color')
+    assert parse_color('transparent') is None
+
+
+def test_the_opacity_of_an_element_multiplies_that_of_its_fill_and_stroke():
+    op = _render_svg_to_pdf_canvas(_doc('<circle cx="50" cy="50" r="30" fill="#FF0000" fill-opacity="0.5" '
+                                        'style="opacity:0.5" stroke="#0000FF" stroke-width="2px" />'), None).ops[0]
+    assert (op['fill_alpha'], op['stroke_alpha'], op['line_width']) == (0.25, 0.5, 2.0)
+
+
+def test_gradients_fill_the_box_of_any_shape():
+    stops = '<stop offset="0%" stop-color="#FF0000" /><stop offset="1" style="stop-color:#0000FF;stop-opacity:0.5" />'
+    defs = ('<defs><linearGradient id="l">%s</linearGradient><radialGradient id="r" cx="50%%" cy="0.5" r="0.5">%s'
+            '</radialGradient><radialGradient id="bare" /><radialGradient>%s</radialGradient></defs>' % ((stops, ) * 3))
+    ops = _render_svg_to_pdf_canvas(_doc(
+        defs + '<rect x="10" y="20" width="40" height="20" fill="url(#l)" /><ellipse cx="50" cy="50" rx="20" ry="10" '
+        'fill="url(#r)" /><path d="M0,0 L30,0 L30,60 Z" fill="url(#r)" /><rect width="9" height="9" fill="url(#bare)" />'
+        '<rect width="9" height="9" fill="url(#gone)" />'), None).ops
+    # A gradient without stops, or that is not there, leaves nothing to draw
+    assert [op['fill_grad'][:2] for op in ops] == [('linear', (10, 20, 50, 20)), ('radial', (50, 50, 20)),
+                                                   ('radial', (15, 30, 30))]
+    assert ops[0]['fill_grad'][2] == ((0.0, (1, 0, 0, 1)), (1.0, (0, 0, 1, 0.5))) and ops[2]['fill_alpha'] == 1
+
+
+def test_a_label_starts_where_its_offset_says_and_never_past_the_end():
+    def at(offset, path = 'M10,50 L10,50 L40,50 L90,50'):
+        body = ('<defs><path id="p" d="%s" /></defs><text font-size="10"><textPath href="#p" startOffset="%s">x</textPath>'
+                '</text><text><textPath href="#gone">y</textPath></text>' % (path, offset))
+        op, = _render_svg_to_pdf_canvas(_doc(body), None).ops
+        return op['ctm'][4]
+    assert [at(v) for v in ('0', '50%', '12.5', '100%', '150%')] == pytest.approx([10, 50, 22.5, 90, 90])
+    assert at('50%', 'M30,50') == at('10', 'M30,50') == 30
+
+
+RDKIT_SVG = ('<svg xmlns="http://www.w3.org/2000/svg" width="60px" height="30px" viewBox="0 0 60 30">'
+             "<rect style='opacity:1.0;fill:#FFFFFF;stroke:none' width='60.0' height='30.0' x='0.0' y='0.0'> </rect>"
+             "<path class='bond-0' d='M 5.0,5.0 L 50.0,20.0' style='fill:none;fill-rule:evenodd;stroke:#0385AE;"
+             "stroke-width:2.0px;stroke-linecap:butt;stroke-linejoin:miter;stroke-opacity:1' /></svg>")
+
+
+def test_an_rdkit_drawing_converts_to_files_and_bytes_at_300_dpi(tmp_path):
+    png, pdf = tmp_path / 'c.png', tmp_path / 'c.pdf'
+    data = convert_svg_to_png(RDKIT_SVG, return_bytes = True, chem = True)
+    assert struct.unpack('>II', data[16:24]) == (250, 125)
+    assert convert_svg_to_png(RDKIT_SVG.encode(), png, chem = True) is None and png.read_bytes() == data
+    assert convert_svg_to_pdf(RDKIT_SVG, pdf, chem = True) is None
+    assert pdf.read_bytes() == glycorender.convert_chem_to_file(RDKIT_SVG, 'c.pdf', return_bytes = True)
+    with pytest.raises(ValueError, match = 'Unsupported extension: gif'):
+        glycorender.convert_chem_to_file(RDKIT_SVG, 'c.gif')
+    with pytest.raises(ValueError, match = 'file_path must be provided'):
+        glycorender.convert_chem_to_file(RDKIT_SVG)
+
+
+def test_a_drawing_converts_to_files_at_any_size(tmp_path):
+    png, pdf = tmp_path / 'd.png', tmp_path / 'd.pdf'
+    convert_svg_to_png(SNFG_SVG, png, output_height = 55)
+    assert struct.unpack('>II', png.read_bytes()[16:24]) == (100, 55)
+    size = lambda **kw: struct.unpack('>II', convert_svg_to_png(SNFG_SVG, return_bytes = True, **kw)[16:24])
+    assert (size(), size(output_width = 400), size(output_width = 400, output_height = 110), size(scale = 2)) == (
+        (200, 110), (400, 220), (400, 110), (400, 220))
+    held = convert_svg_to_pdf(SNFG_SVG, pdf, return_canvas = True)
+    assert not pdf.exists()
+    held.save()
+    assert pdf.read_bytes()[:5] == b'%PDF-'
+    with pytest.raises(ValueError, match = 'png_file_path must be provided'):
+        convert_svg_to_png(SNFG_SVG)
+
+
+def test_text_at_a_point_keeps_its_lines_and_its_centering():
+    d = svgdraw.Drawing(100, 100)
+    d.append(svgdraw.Text('Two\nlines', 20, 50, 40, text_anchor = 'middle', fill = '#C23537'))
+    d.append(svgdraw.Text('H', 20, 50, 40, center = True))
+    d.append(svgdraw.Text('H', 20, 50, 40))
+    two, lines, centered, plain = _render_svg_to_pdf_canvas(d.as_svg(), None).ops
+    assert (two['text'], lines['text']) == ('Two', 'lines') and two['fill_rgb'] == parse_color('#C23537')
+    assert two['ctm'][5] - lines['ctm'][5] == pytest.approx(20) and two['ctm'][5] == plain['ctm'][5]
+    # The middle of the line between ascent and descent, below which its baseline lies, comes to the point
+    face = pdfmetrics.fonts[font_to_use].ttf
+    assert plain['ctm'][5] - centered['ctm'][5] == pytest.approx(10 * (face.ascent + face.descent) / face.units_per_em)
+    assert centered['ctm'][4] == pytest.approx(50 - pdfmetrics.stringWidth('H', font_to_use, 20) / 2)
+
+
 def test_a_path_nested_in_defs_is_not_drawn():
     nested = ('<defs><g><path d="M0,0 L9,0 L9,9 Z" fill="#FF0000" id="p" /></g></defs>'
               '<rect width="5" height="5" fill="#00FF00" />')
@@ -1035,7 +1151,7 @@ def test_a_path_nested_in_defs_is_not_drawn():
 @pytest.mark.parametrize('path, circle, end', [('M0,50 L80,50', 'cx="80" cy="50"', 55),
                                                ('M0,50 L10,50', 'cx="10" cy="50"', 10),
                                                ('M0,50 L80,50', 'cx="40" cy="50"', 80),
-                                               ('M0,50 H80', 'cx="80" cy="50"', 80)])
+                                               ('M0,50 H80', 'cx="80" cy="50"', 55)])
 def test_a_linkage_trims_at_an_invisible_circle(path, circle, end):
     body = '<path d="%s" stroke-width="4.0" stroke="#000000" /><circle %s r="5" fill="none" />' % (path, circle)
     op = next(o for o in _render_svg_to_pdf_canvas(_doc(body), None).ops if o['line_width'] == 4.0)
@@ -1264,6 +1380,18 @@ def test_a_rotated_clip_cuts_along_its_own_sides():
     other = ((-20, -20, 40, 40), (math.cos(turn), math.sin(turn), -math.sin(turn), math.cos(turn), 70, 50))
     px = _clipped_page(diamond, other)
     assert tuple(px[50, 60]) == (0, 0, 255) and tuple(px[50, 40]) == (255, 0, 0) and tuple(px[50, 80]) == (255, 0, 0)
+
+
+def test_a_clip_survives_the_way_through_svg():
+    clipped = ('<svg xmlns="http://www.w3.org/2000/svg" width="60" height="60" viewBox="0 0 60 60">'
+               '<defs><clipPath id="c"><rect x="10" y="15" width="30" height="20" /></clipPath></defs>'
+               '<g clip-path="url(#c)"><circle cx="30" cy="30" r="25" fill="#ff0000" /></g></svg>')
+    drawn = svgin.build(clipped, None, (font_to_use, font_to_use))
+    svg = drawn.to_svg()
+    assert svg.count('<clipPath') == 1 and svg.count('clip-path="url(#') == 1
+    again = svgin.build(svg, None, (font_to_use, font_to_use))
+    first, second = (raster.render(c.ops, 60, 60, background = (1, 1, 1)) for c in (drawn, again))
+    assert np.array_equal(first, second) and tuple(first[25, 25]) == (255, 0, 0) and tuple(first[10, 30]) == (255,) * 3
 
 
 def test_an_axis_aligned_clip_needs_no_mask():
@@ -1697,6 +1825,10 @@ def test_eps_draws_vector_and_flattens_only_what_is_translucent():
     head = eps.split(b'%%EndComments')[0].decode('latin-1')
     assert head.startswith('%!PS-Adobe-3.0 EPSF-3.0') and '%%BoundingBox: 0 0 200 120' in head
     assert '%%Title: (A \\(test\\))' in head and '%%Creator: tests' in head and 'DocumentSuppliedResources' in head
+    # A title outside Latin-1, as a Greek anomer is, keeps what the comment can say
+    assert b'%%Title: (?2,6 \xe9)' in c.to_eps(150, 'α2,6 é')
+    # What follows a line break in a comment would run as PostScript
+    assert b'%%Title: (Two lines)' in c.to_eps(150, 'Two\nlines')
     body = _eps_body(eps)
     # One image, for the disc and what lies under it, between the run up to the disc and the clipped square after it;
     # the disc itself is in no run, and the invisible target nowhere

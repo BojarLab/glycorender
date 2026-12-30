@@ -5,13 +5,16 @@ glycan drawings pasted in. Unlike render.py this walks the tree in document orde
 nested transforms; it is deliberately not a complete SVG implementation.
 """
 import base64, math, re
+from functools import lru_cache
 import xml.etree.ElementTree as ET
 from . import pdfwrite as canvas
-from .pdfwrite import pdfmetrics, italic_of
+from .pdfwrite import pdfmetrics, italic_of, _mul
 
 _ENTITY_DECL = re.compile(r'<!ENTITY', re.I)
 _NUM = re.compile(r'[-+]?(?:\d*\.\d+|\d+\.?)(?:[eE][-+]?\d+)?')
 _CMD = re.compile(r'([MmLlHhVvCcSsQqTtAaZz])')
+# How many numbers each path command takes at a time
+_NEED = {'M': 2, 'L': 2, 'H': 1, 'V': 1, 'C': 6, 'S': 4, 'Q': 4, 'T': 2, 'A': 7, 'Z': 0}
 # Century Gothic Italic's angle, at which the upright face leans where a family has no italic face registered
 ITALIC = math.tan(math.radians(7.6))
 _TRANSFORM = re.compile(r'(matrix|translate|scale|rotate|skewX|skewY)\s*\(([^)]*)\)')
@@ -20,7 +23,9 @@ _NAMED = {'none': None, 'black': (0, 0, 0), 'white': (1, 1, 1), 'red': (1, 0, 0)
           'gray': (.502, .502, .502), 'grey': (.502, .502, .502), 'silver': (.753, .753, .753),
           'orange': (1, .647, 0), 'purple': (.5, 0, .5), 'brown': (.647, .165, .165),
           'pink': (1, .753, .796), 'lime': (0, 1, 0), 'navy': (0, 0, .5), 'teal': (0, .5, .5),
-          'olive': (.5, .5, 0), 'maroon': (.5, 0, 0), 'darkblue': (0, 0, .545), 'skyblue': (.529, .808, .922)}
+          'olive': (.5, .5, 0), 'maroon': (.5, 0, 0), 'darkblue': (0, 0, .545), 'skyblue': (.529, .808, .922),
+          'darkgoldenrod': (.722, .525, .043), 'orchid': (.855, .439, .839), 'saddlebrown': (.545, .271, .075),
+          'orangered': (1, .271, 0), 'firebrick': (.698, .133, .133)}
 _INHERIT = ('fill', 'stroke', 'stroke-width', 'opacity', 'fill-opacity', 'stroke-opacity', 'fill-rule',
             'stroke-linecap', 'stroke-linejoin', 'stroke-dasharray', 'stroke-dashoffset',
             'font-size', 'font-weight', 'font-style', 'text-anchor')
@@ -51,12 +56,15 @@ def _href(el):
     return None
 
 
+# Cached, as is _color: a drawing repeats few numbers and colors over all its elements
+@lru_cache(4096)
 def _num(v, default=0.0):
     if v is None: return default
     m = _NUM.search(str(v))
     return float(m.group()) if m else default
 
 
+@lru_cache(1024)
 def _color(text):
     if not text: return None
     text = text.strip().lower()
@@ -118,30 +126,21 @@ def _transform(text):
     return m
 
 
-def _mul(n, m):
-    """n applied first, then m."""
-    return (n[0]*m[0] + n[1]*m[2], n[0]*m[1] + n[1]*m[3], n[2]*m[0] + n[3]*m[2],
-            n[2]*m[1] + n[3]*m[3], n[4]*m[0] + n[5]*m[2] + m[4], n[4]*m[1] + n[5]*m[3] + m[5])
-
-
 def parse_path(d):
     """Full SVG path grammar, including arcs and scientific notation, as absolute M/L/C/Z ops."""
     out = []
     x = y = sx = sy = 0.0
     px = py = None
     prev = None
-    parts = [p for p in _CMD.split(d or '') if p and p.strip()]
-    i = 0
-    while i < len(parts):
-        cmd = parts[i]
-        args = [float(v) for v in _NUM.findall(parts[i + 1])] if i + 1 < len(parts) and not _CMD.fullmatch(parts[i + 1]) else []
-        i += 2 if args else 1
+    # Whatever leads the first command, then each command and what follows it
+    parts = _CMD.split(d or '')
+    for cmd, text in zip(parts[1::2], parts[2::2]):
+        args = list(map(float, _NUM.findall(text)))
         rel = cmd.islower()
         k = cmd.upper()
-        need = {'M': 2, 'L': 2, 'H': 1, 'V': 1, 'C': 6, 'S': 4, 'Q': 4, 'T': 2, 'A': 7, 'Z': 0}[k]
-        chunks = [args[j:j + need] for j in range(0, len(args), need)] if need else [[]]
-        for n, a in enumerate(chunks):
-            if len(a) < need: break
+        need = _NEED[k]
+        for n in range(0, len(args) - need + 1, need) if need else (0,):
+            a = args[n:n + need]
             if k == 'M':
                 x, y = (x + a[0], y + a[1]) if rel else (a[0], a[1])
                 if n == 0:
