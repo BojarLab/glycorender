@@ -465,6 +465,8 @@ def build(svg_data, target, font=('Pyranova', 'Pyranova-Bold')):
         if _tag(node) == 'style':
             for rule in re.findall(r'(?:^|[\s}])\*\s*\{([^}]*)\}', node.text or ''):
                 _declare(base, rule)
+    # The outermost element's own paint and opacity hold for all within it, as Google Slides writes `fill="none"` there
+    base = _style(root, base)
     for child in root:
         r.walk(child, base, ctm, None, 1)
     return c

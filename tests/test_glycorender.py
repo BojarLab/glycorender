@@ -1163,6 +1163,15 @@ def test_a_one_command_path_stands_with_an_invisible_circle_around():
     assert _render_svg_to_pdf_canvas(_doc(body), None).ops is not None
 
 
+def test_svgin_takes_the_style_of_the_outermost_element():
+    box = ('<svg viewBox="0 0 10 10" %s><path stroke="red" d="M1 1h8v8h-8z"/>'
+           '<g fill="blue"><rect width="2" height="2"/></g></svg>')
+    for said in ('fill="none" opacity="0.5"', 'style="fill:none;opacity:0.5"'):
+        outline, rect = svgin.build(box % said, BytesIO()).ops
+        assert not outline['fill'] and outline['stroke_alpha'] == 0.5
+        assert rect['fill'] and rect['fill_rgb'] == (0, 0, 1) and rect['fill_alpha'] == 0.5
+
+
 def test_svgin_takes_matplotlibs_universal_rule():
     rule = '<defs><style type="text/css">*{stroke-linejoin: round; stroke-linecap: butt}</style></defs>'
     ops = _built(rule + '<path d="M0,0 L9,9 L0,9" fill="none" stroke="#000000" />'
